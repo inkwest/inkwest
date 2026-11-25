@@ -1,8 +1,10 @@
 # Inkwest — Flux d'un message (utilisateur → Claude)
 
-Diagrammes du parcours d'un message en mode **`claude-cli`** (config actuelle), plus
-les variantes (providers API, sandbox). Le secret ne traverse jamais le frontend ni
-le prompt : il est injecté dans l'environnement du process `claude` côté backend.
+Diagrammes du parcours d'un message en mode **`claude-cli`** : §1/§2 montrent le chemin
+`SANDBOX_ENABLED=false` (`claude` sous-process du backend), plus le flux sandbox par défaut (§4).
+Le secret ne traverse jamais le frontend ni le prompt : le token GitLab passe par l'env
+(`docker exec -e` dans la toolbox par défaut) ; les creds AWS/kube sont des fichiers en RAM, montés
+en lecture seule, l'env ne portant que leurs chemins.
 
 ## 1. Vue composants (flowchart)
 
@@ -100,7 +102,7 @@ flowchart LR
     X -->|"résultat (sans secret)"| M
 ```
 
-## 4. Variante — sandbox (implémentée, `SANDBOX_ENABLED=true`)
+## 4. Défaut — sandbox (`SANDBOX_ENABLED=true`)
 
 Isolation forte : **une paire de conteneurs par conversation** (réutilisée d'un
 message à l'autre, pour `--resume`) au lieu de lancer `claude` dans le conteneur
@@ -140,7 +142,7 @@ flowchart TD
 - **Historique** : en `claude-cli`, tenu par Claude Code via `--resume <cli_session_id>`
   (Inkwest mémorise l'ID en DB).
 - **Isolation conversations** : cwd `/tmp/inkwest-sessions/<sid>` distinct par session.
-- **Isolation filesystem/réseau** : par défaut `claude` tourne dans le conteneur
-  backend (accès filesystem, egress libre) ; avec `SANDBOX_ENABLED=true` chaque
-  conversation est isolée dans sa paire toolbox+squid (§4).
+- **Isolation filesystem/réseau** : par défaut chaque conversation est isolée dans
+  sa paire toolbox+squid (§4) ; avec `SANDBOX_ENABLED=false`, `claude` tourne dans le
+  conteneur backend (accès filesystem, egress libre).
 ```

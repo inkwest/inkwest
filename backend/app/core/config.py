@@ -2,12 +2,16 @@
 Application configuration using pydantic-settings.
 """
 
+import ipaddress
+import os
 import re
+import socket
+import unicodedata
 from datetime import datetime
 from functools import lru_cache
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import SecretStr, model_validator
+from pydantic import SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.core.push_keys import is_p256_public_key, is_vapid_subject, load_vapid
@@ -215,8 +219,10 @@ class Settings(BaseSettings):
     # squid proxy on an internal-only network; the toolbox's only egress path is the
     # proxy's domain allowlist. The backend drives the host Docker daemon via the
     # `docker` CLI (Docker-out-of-Docker). See app.services.sandbox.
+    # On by default: off runs the engine inside the backend container, with its filesystem and
+    # unrestricted egress. Turning it off is an explicit operator choice (SANDBOX_ENABLED=false).
     # ==========================================================================
-    sandbox_enabled: bool = False
+    sandbox_enabled: bool = True
     sandbox_docker_path: str = "docker"
     sandbox_toolbox_image: str = ""  # claude-toolbox image (claude + kubectl + aws)
     # Image the broker spawns the inkwest-agent worker in (P1.3). Empty = reuse
@@ -235,7 +241,8 @@ class Settings(BaseSettings):
     # Optional host path bind-mounted read-only as the squid error_directory
     # (/etc/squid/errors): the LLM-parseable error templates in sandbox/errors.
     # The checked-in squid.conf sets error_directory, so set this whenever
-    # sandbox_squid_conf points at it. Empty = squid's stock pages.
+    # sandbox_squid_conf points at it. Required with the sandbox on: squid FATALs on the
+    # missing error_directory otherwise.
     sandbox_squid_errors: str = ""
     # Optional host path bind-mounted read-only at a DEDICATED /conf.d in the proxy: the
     # checked-in squid.conf `include`s /conf.d/*.conf, so local/site-specific ACL fragments
@@ -343,11 +350,12 @@ class Settings(BaseSettings):
     # minted per turn, swaps it for the backend-held aws_bearer_token_bedrock, and forwards
     # to real Bedrock. The sandbox holds only the grant + the broker base URL (which rides the
     # SAME host as mcp_proxy_base_url, inheriting its squid allowlist + host-gateway --add-host
-    # — no new egress rule). Off (default): today's behavior — the real bearer rides
-    # sandbox_env_file into the sandbox. Rollback = flip this off + restore the bearer in
+    # — no new egress rule). On by default; inert while sandbox_enabled is off. Off: the real
+    # bearer rides sandbox_env_file into the sandbox, which an Anthropic API key backend
+    # needs (the broker is Bedrock-only). Rollback = flip this off + restore the bearer in
     # sandbox_env_file (see docs/llm-auth-broker.md §Rollback).
     # ==========================================================================
-    llm_broker_enabled: bool = False
+    llm_broker_enabled: bool = True
     # Base URL the sandbox uses to reach the broker, when it must differ from
     # mcp_proxy_base_url. Empty = inherit that host (today's behavior, one host for both).
     # Splitting them exists for one reason: mcp_proxy_base_url doubles as the OAuth2 redirect
@@ -412,6 +420,24 @@ class Settings(BaseSettings):
             and self.vapid_subject
         )
 
+    @field_validator(
+        "sandbox_toolbox_image",
+        "sandbox_squid_image",
+        "sandbox_squid_conf",
+        "sandbox_squid_confd",
+        "sandbox_squid_errors",
+        "sandbox_env_file",
+        "aws_bearer_token_bedrock",
+        "aws_region",
+        "llm_broker_base_url",
+        "mcp_proxy_base_url",
+        mode="before",
+    )
+    @classmethod
+    def _strip(cls, value: Any) -> Any:
+        # Padding from an env file or a YAML block must not make a whitespace-only value look set.
+        return value.strip() if isinstance(value, str) else value
+
     @model_validator(mode="after")
     def _stamp_dev_version(self) -> "Settings":
         # "dev" means no build-time VERSION was injected. On a local/dev run, swap it
@@ -435,17 +461,152 @@ def get_settings() -> Settings:
     return Settings()
 
 
+# The code default, plus the placeholder the root .env.example and docker-compose.yml ship.
+_SECRET_KEY_PLACEHOLDERS = frozenset(
+    {
+        "change-me-in-production",  # pragma: allowlist secret
+        "change-this-to-a-random-secret-in-production",  # pragma: allowlist secret
+    }
+)
+
+# Model credentials the LLM broker keeps out of the sandbox.
+SANDBOX_MODEL_CREDENTIALS = frozenset(
+    {
+        "AWS_BEARER_TOKEN_BEDROCK",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+    }
+)
+
+_DNS_LABEL = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
+
+
+def validate_sandbox_env_file(path: str, *, broker_on: bool) -> None:
+    """Refuse a sandbox env file Docker cannot read or parse, or one that hands the sandbox a
+    model credential while the broker is on. Errors name the setting, a line number or a
+    credential key, never file content.
+    """
+    if not path:
+        return
+    try:
+        with open(path, "rb") as fh:
+            raw = fh.read()
+    except OSError:
+        raise ValueError("SANDBOX_ENV_FILE is missing, unreadable or a directory") from None
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ValueError("SANDBOX_ENV_FILE is not valid UTF-8") from None
+    found = set()
+    # Mirrors docker --env-file: BOM, CRLF and leading whitespace dropped, `#` lines skipped,
+    # and a bare KEY copies the backend's own value of KEY into the container.
+    for number, line in enumerate(text.removeprefix("\ufeff").split("\n"), start=1):
+        line = line.removesuffix("\r").lstrip()
+        if not line or line.startswith("#"):
+            continue
+        key = line.partition("=")[0]
+        # Docker rejects these and quotes the whole record in its error: refuse them first.
+        if not key or " " in key or "\t" in key:
+            raise ValueError(
+                f"SANDBOX_ENV_FILE line {number} has an empty key or whitespace in its key"
+            )
+        if key in SANDBOX_MODEL_CREDENTIALS:
+            found.add(key)
+    if found and broker_on:
+        raise ValueError(
+            f"SANDBOX_ENV_FILE sets or names {', '.join(sorted(found))} while LLM_BROKER_ENABLED "
+            "is true: the broker keeps model credentials out of the sandbox. Remove them, or set "
+            "LLM_BROKER_ENABLED=false"
+        )
+
+
+def _ip(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    try:
+        return ipaddress.ip_address(host)
+    except ValueError:
+        return None
+
+
+def _legacy_ipv4(host: str) -> bool:
+    try:
+        socket.inet_aton(host)
+    except OSError:
+        return False
+    return True
+
+
+def _base_url_problem(value: str, *, sandbox_on: bool) -> str | None:
+    """Why a broker / MCP proxy base URL is refused, or None. The reason never quotes it."""
+    if any(c.isspace() or unicodedata.category(c) == "Cc" for c in value):
+        return "contains whitespace or a control character"
+    if "?" in value or "#" in value:
+        return "has a query or fragment"
+    scheme, sep, rest = value.partition("://")
+    scheme = scheme.lower()
+    if not sep or scheme not in ("http", "https"):
+        return "must be an http or https URL"
+    netloc, slash, path = rest.partition("/")
+    path = slash + path
+    if "@" in netloc:
+        return "must not carry userinfo"
+    if netloc.startswith("["):
+        inner, bracket, port_part = netloc[1:].partition("]")
+        ip = _ip(inner) if bracket else None
+        if not isinstance(ip, ipaddress.IPv6Address):
+            return "has an invalid IPv6 literal"
+        host = inner
+        if port_part and not port_part.startswith(":"):
+            return "has an invalid host"
+        has_port, port = bool(port_part), port_part[1:]
+    else:
+        host, colon, port = netloc.partition(":")
+        has_port = bool(colon)
+        ip = _ip(host)  # no ":" left, so only an IPv4 literal can parse here
+        if ip is None and _legacy_ipv4(host):
+            # Resolvers read 127.1 or 0x7f000001 as IPs, which the loopback check would miss.
+            return "has a non-canonical IPv4 host"
+        if ip is None:
+            labels = host.split(".")
+            if (
+                len(host) > 253
+                or not all(_DNS_LABEL.fullmatch(label) for label in labels)
+                or labels[-1].isdigit()
+            ):
+                return "has an invalid host"
+    if has_port:
+        if not port:
+            return "has an empty port"
+        if not (port.isascii() and port.isdigit() and 1 <= int(port) <= 65535):
+            return "has a port outside 1-65535"
+    if sandbox_on:
+        host = host.lower()
+        mapped = getattr(ip, "ipv4_mapped", None)
+        if (
+            host == "localhost"
+            or host.endswith(".localhost")
+            or any(a is not None and (a.is_loopback or a.is_unspecified) for a in (ip, mapped))
+        ):
+            return "points at a loopback or unspecified host, which is the sandbox itself"
+        if scheme == "http" and path not in ("", "/"):
+            return "must have an empty or / path over http"
+    return None
+
+
 def validate_settings() -> None:
     """Validate required settings on startup."""
     settings = get_settings()
 
     # Check AI provider configuration
-    default_secret = "change-me-in-production"  # pragma: allowlist secret
     if settings.app_env == "production":
         if not settings.secret_key or not settings.secret_key.strip():
             raise ValueError("SECRET_KEY must not be empty in production")
-        if settings.secret_key == default_secret:
-            raise ValueError("SECRET_KEY must be changed from default in production")
+        if settings.secret_key.strip() in _SECRET_KEY_PLACEHOLDERS:
+            raise ValueError(
+                "SECRET_KEY must be changed from the shipped placeholder in production"
+            )
         # Security: with OIDC off, get_current_user auto-issues an admin dev user with no
         # credential (dependencies.py). That is a dev-only convenience; in production it means
         # unauthenticated admin access to the whole surface, so refuse to boot.
@@ -455,9 +616,30 @@ def validate_settings() -> None:
             )
 
     # Engines validated here (local import: app.services.engines reads settings).
-    from app.services.engines import inkwest_agent_enabled, validate_engines
+    from app.services.engines import (
+        CLAUDE_CLI,
+        enabled_engines,
+        inkwest_agent_enabled,
+        validate_engines,
+    )
 
     validate_engines()
+    cli_enabled = CLAUDE_CLI in enabled_engines()
+    # The agent engines only run in the sandbox: without it a Claude turn silently falls
+    # back to an unsandboxed claude-cli the operator never enabled.
+    if not settings.sandbox_enabled and not cli_enabled:
+        raise ValueError(
+            "SANDBOX_ENABLED=false needs 'claude-cli' in AGENTIC_ENGINES: the agent engines run "
+            "only in the sandbox"
+        )
+
+    for name, url in (
+        ("LLM_BROKER_BASE_URL", settings.llm_broker_base_url),
+        ("MCP_PROXY_BASE_URL", settings.mcp_proxy_base_url),
+    ):
+        problem = url and _base_url_problem(url, sandbox_on=settings.sandbox_enabled)
+        if problem:
+            raise ValueError(f"{name} {problem}")
 
     # The inkwest-agent engine runs a Bedrock Converse loop, so it needs an AWS region
     # (orchestrator_inkwest_agent passes settings.aws_region to the agent). Credentials
@@ -466,20 +648,67 @@ def validate_settings() -> None:
     # streams to bedrock-runtime.<region> — serves EVERY sandboxed engine (claude-cli's
     # cli_broker_env included, not just the agent engines), so when it is on the bearer +
     # region must exist or every turn dies on an opaque mid-turn broker 4xx/5xx instead
-    # of failing at boot. Default claude-cli-only/broker-off deployment needs no AWS.
+    # of failing at boot. A sandbox-off deployment needs no AWS (the broker is inert there).
     if inkwest_agent_enabled() and not settings.aws_region:
         raise ValueError("AWS_REGION is required when the 'inkwest-agent' engine is enabled")
+    # Both defaults are on, so an install that never mentions the sandbox lands here: name the
+    # opt-out in the error rather than let every turn die provisioning a container with no image.
+    if settings.sandbox_enabled:
+        missing = [
+            name
+            for name, value in (
+                ("SANDBOX_TOOLBOX_IMAGE", settings.sandbox_toolbox_image),
+                ("SANDBOX_SQUID_IMAGE", settings.sandbox_squid_image),
+                # Non-empty only: these are host paths dind resolves, not the backend.
+                ("SANDBOX_SQUID_CONF", settings.sandbox_squid_conf),
+                ("SANDBOX_SQUID_CONFD", settings.sandbox_squid_confd),
+                ("SANDBOX_SQUID_ERRORS", settings.sandbox_squid_errors),
+            )
+            if not value
+        ]
+        if missing:
+            opt_out = (
+                "; or set SANDBOX_ENABLED=false with AGENTIC_ENGINES=claude-cli to run Claude "
+                "Code unsandboxed in the backend container"
+                if cli_enabled
+                else ""
+            )
+            raise ValueError(
+                f"{', '.join(missing)} required when SANDBOX_ENABLED is true (the default){opt_out}"
+            )
     if settings.llm_broker_enabled and settings.sandbox_enabled:
         if not settings.aws_bearer_token_bedrock:
             raise ValueError(
-                "AWS_BEARER_TOKEN_BEDROCK is required when LLM_BROKER_ENABLED is true "
-                "(the broker swaps it in for the per-turn sandbox grant)"
+                "AWS_BEARER_TOKEN_BEDROCK is required when LLM_BROKER_ENABLED is true (the "
+                "default; the broker swaps it in for the per-turn sandbox grant). Set "
+                "LLM_BROKER_ENABLED=false to keep the model key in SANDBOX_ENV_FILE instead, "
+                "e.g. for an Anthropic API key (the broker is Bedrock-only)"
             )
         if not settings.aws_region:
             raise ValueError(
-                "AWS_REGION is required when LLM_BROKER_ENABLED is true "
-                "(the broker streams to bedrock-runtime.<region>)"
+                "AWS_REGION is required when LLM_BROKER_ENABLED is true (the default; the "
+                "broker streams to bedrock-runtime.<region>); set LLM_BROKER_ENABLED=false to "
+                "keep the model key in SANDBOX_ENV_FILE instead"
             )
+        # Without a host, llm_broker.broker_base_url() falls back to the real bearer in the
+        # sandbox on every turn: the exposure the broker removes. Refuse that at boot.
+        if not (settings.llm_broker_base_url or settings.mcp_proxy_base_url):
+            raise ValueError(
+                "LLM_BROKER_BASE_URL or MCP_PROXY_BASE_URL is required when LLM_BROKER_ENABLED "
+                "is true (the sandbox reaches the broker through that host); set "
+                "LLM_BROKER_ENABLED=false to keep the model key in SANDBOX_ENV_FILE instead"
+            )
+        # The grant store lives in this process's RAM: a second worker would 401 every model
+        # call it did not mint. Checked here so it fails before any startup side effect.
+        workers = int(os.environ.get("WEB_CONCURRENCY", "1") or "1")
+        if workers > 1:
+            raise ValueError(
+                f"LLM_BROKER_ENABLED requires a single worker (WEB_CONCURRENCY={workers}); the "
+                "per-turn grant store lives in process RAM. Run single-worker with single-replica "
+                "deployment (or sticky routing), or disable LLM_BROKER_ENABLED."
+            )
+    if settings.sandbox_enabled:
+        validate_sandbox_env_file(settings.sandbox_env_file, broker_on=settings.llm_broker_enabled)
 
     # Connectors: validate each enabled connector's required config in production.
     if settings.connectors_enabled and settings.app_env == "production":

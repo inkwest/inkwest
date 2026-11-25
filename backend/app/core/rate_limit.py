@@ -1,9 +1,10 @@
 """In-process token-bucket rate limiting.
 
 Single-replica by design — the app already assumes one process for its in-RAM stores
-(main.py fail-fasts on WEB_CONCURRENCY>1), so an in-process limiter is consistent and
-needs no Redis. It is a first line of defense for a public endpoint (auth brute-force,
-request floods, LLM cost abuse); pair it with an ingress/WAF limit for multi-node scale.
+(boot fails on WEB_CONCURRENCY>1 with broker+sandbox on, or an OAuth2 MCP catalog), so an
+in-process limiter is consistent and needs no Redis. It is a first line of defense for a
+public endpoint (auth brute-force, request floods, LLM cost abuse); pair it with an
+ingress/WAF limit for multi-node scale.
 
 Pure and testable: `TokenBucket` takes an injectable clock, and `client_ip` is a plain
 function over request headers. The FastAPI glue (`RateLimitMiddleware`) lives here too.

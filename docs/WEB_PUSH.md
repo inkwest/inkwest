@@ -146,8 +146,8 @@ No tooling: replace both keys (same pair) and restart.
 - In-flight invites are cancelled on shutdown and lost (`push_invites_cancelled`).
 - The task set, semaphore and pending cap are in-process, but no state is shared across
   requests: the process that serves `create_share` sends its pushes, at most once. Push adds no
-  constraint to multi-worker or multi-replica runs (unlike the OAuth2 MCP and LLM broker stores,
-  which fail fast on `WEB_CONCURRENCY>1`). The metric is per process, like every other.
+  constraint to multi-worker or multi-replica runs (unlike the OAuth2 MCP and LLM broker stores:
+  boot fails on `WEB_CONCURRENCY>1` with an OAuth2 MCP catalog, or with broker+sandbox on). The metric is per process, like every other.
 - Session title and inviter name travel end-to-end encrypted, but show on the lock screen.
 - Browsers whose push service is not allowlisted cannot subscribe.
 

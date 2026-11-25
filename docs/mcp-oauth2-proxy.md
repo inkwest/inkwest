@@ -331,7 +331,8 @@ only route out is the per-conversation squid proxy with a domain allowlist
   `http://host-gateway-alias:8000`) — the hostname the CLI uses. No localhost default;
   when unset, oauth MCP injection into `.claude.json` is **silently skipped** (logged at
   debug in `mcp_config.py:_oauth_proxy_servers`), not a startup error — the feature is simply
-  not wired. Startup fails fast only on `WEB_CONCURRENCY > 1` (`main.py`).
+  not wired. For OAuth2 MCP, startup fails fast only on `WEB_CONCURRENCY > 1` with a
+  populated OAuth2 MCP catalog (`main.py` lifespan).
 - Reachability mechanism — **`MCP_PROXY_BASE_URL` + the squid allowlist are the contract;
   the resolution path is topology-specific** (`sandbox.py`, the `mcp_proxy_base_url` block):
   - **prod / kube:** set `MCP_PROXY_BASE_URL` to the backend's **Service DNS** (e.g.
