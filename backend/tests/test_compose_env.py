@@ -38,7 +38,9 @@ def _settings_env_names() -> set[str]:
 ENV_NAMES = _settings_env_names()
 
 
-def _compose_config(file: str, shell: dict[str, str]) -> subprocess.CompletedProcess[str]:
+def _compose_config(
+    file: str, shell: dict[str, str], env_file: str = "/dev/null"
+) -> subprocess.CompletedProcess[str]:
     if shutil.which("docker") is None or (
         subprocess.run(["docker", "compose", "version"], capture_output=True).returncode != 0
     ):
@@ -46,7 +48,7 @@ def _compose_config(file: str, shell: dict[str, str]) -> subprocess.CompletedPro
     env = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME") or k.startswith("DOCKER_")}
     env.update(shell)
     return subprocess.run(
-        ["docker", "compose", "--env-file", "/dev/null", "-f", str(REPO / file)]
+        ["docker", "compose", "--env-file", env_file, "-f", str(REPO / file)]
         + ["config", "--format", "json"],
         env=env,
         capture_output=True,
@@ -55,8 +57,8 @@ def _compose_config(file: str, shell: dict[str, str]) -> subprocess.CompletedPro
     )
 
 
-def _backend_env(file: str, shell: dict[str, str]) -> dict[str, str]:
-    proc = _compose_config(file, shell)
+def _backend_env(file: str, shell: dict[str, str], env_file: str = "/dev/null") -> dict[str, str]:
+    proc = _compose_config(file, shell, env_file)
     assert proc.returncode == 0, proc.stderr
     environ = json.loads(proc.stdout)["services"]["backend"]["environment"]
     # A bare entry with no value renders as null: the container never sees the key.

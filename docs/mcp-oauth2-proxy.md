@@ -337,8 +337,11 @@ only route out is the per-conversation squid proxy with a domain allowlist
   the resolution path is topology-specific** (`sandbox.py`, the `mcp_proxy_base_url` block):
   - **prod / kube:** set `MCP_PROXY_BASE_URL` to the backend's **Service DNS** (e.g.
     `http://inkwest-backend.<ns>.svc.cluster.local:8000`) or its ingress URL. The squid
-    container resolves it with its own resolver and the allowlist gates it — **no `--add-host`
-    is injected.** This is the native path; nothing host-gateway-shaped is involved.
+    container resolves it with its own resolver: **no `--add-host` is injected.** A plain-HTTP
+    Service host needs a `/conf.d/*.conf` fragment `acl backend_hosts dstdomain
+    inkwest-backend.<ns>.svc.cluster.local` (plus `acl backend_ports port <port>` off 8000).
+    Prefer it to the ingress: an `https` backend host must sit in `allowed_domains`, which opens
+    every backend route through it (squid cannot path-filter CONNECT).
   - **local dev (docker-in-docker):** Docker's `host-gateway` magic resolves, *inside dind*,
     to dind's inner bridge gateway — a dead end (nothing serves the backend there), and there
     is no Service DNS. So the **sentinel host `host.docker.internal`** is special-cased: the
@@ -352,18 +355,25 @@ only route out is the per-conversation squid proxy with a domain allowlist
     still-attached backend makes every network removal fail silently (`check=False`) on idle
     reaps and startup sweeps — leaked networks accumulate until Docker's address pool is
     exhausted and **all** sandbox provisioning fails platform-wide.
-- The alias must be added to the squid domain allowlist (`sandbox_squid_conf`), and the
+- Squid must let the host through, and the
   squid config must be checked for SSE-compatibility: default `read_timeout` (15 min idle)
   will sever quiet long-lived streams — raise it for the backend host entry, and verify
   no response buffering directive applies. Pin both requirements in the squid conf
   shipped for sandboxes.
-- Plain HTTP through squid is fine (no CONNECT needed) — **but the proxy's port must be in
-  squid's `Safe_ports`.** `squid.conf` ships `Safe_ports = {80, 443}` and `http_access deny
-  !Safe_ports` runs *before* the domain allow, so a backend served on e.g. `:8000` is
-  rejected (`TCP_DENIED/403`) despite an allowlisted host — the OAuth2 MCP server then
-  silently fails to load and the agent reports "no such connector". Add `acl Safe_ports port
-  <mcp-proxy-port>` alongside the host allow in the conf.d fragment (it accumulates). No-op
-  when the proxy is served on 443.
+- Squid rules (`sandbox/squid.conf`, `sandbox/conf.d/README.md`): a plain-HTTP backend
+  host is reachable only at `/api/mcp-proxy/` and `/api/llm-proxy/` (`ERR_BACKEND_PATH`
+  otherwise). The sentinels on port 8000 are seeded; another host or port goes in a
+  `/conf.d/*.conf` fragment holding `acl` lines only, never `http_access`:
+  `acl backend_hosts dstdomain <host>` + `acl backend_ports port <port>` (independent ACLs:
+  each backend host also gets 8000, the sentinels get the fragment port). An `https` MCP host
+  is reached by CONNECT and stays in `allowed_domains`. Never put a plain-HTTP backend host in
+  `allowed_domains` (opens every route); an `https` backend host has to go there, with the
+  same exposure, so use plain-HTTP Service DNS + `backend_hosts`. Do not widen `Safe_ports`:
+  generic egress is gated by `egress_ports` (80, 443), defined in `squid.conf` only. To
+  migrate a legacy fragment, replace `acl allowed_domains dstdomain <host>` with `acl backend_hosts dstdomain
+  <host>` and `acl Safe_ports port <port>` with `acl backend_ports port <port>`, then recreate
+  the proxies; until then a backend off 80/443 fails closed (`ERR_EGRESS_PORT`) and one on
+  80/443 stays fully open.
 - Side effect, by design: every MCP tool call shows up in the per-conversation squid
   access log and therefore in the egress UI — useful traffic audit (consent events go to
   `connector_audit_log`, work item 2). The log records URLs only (the JWT is in a header);
@@ -458,8 +468,9 @@ a cookie). The single-use, short-expiry pending-state row is the sole binding be
 callback and a user — which is exactly why `state` must be unguessable (`token_urlsafe(32)`)
 and deleted on first use.
 
-Callback redirect URI = `<backend base URL>/api/mcp/oauth/callback`, single fixed value
-registered at the AS / sent in DCR.
+Callback redirect URI = `<MCP_OAUTH_REDIRECT_BASE or FRONTEND_URL>/api/mcp/oauth/callback`
+(`mcp.py` `_redirect_uri`), single fixed value registered at the AS / sent in DCR. It is
+unrelated to `MCP_PROXY_BASE_URL`, the sandbox's route to the proxy.
 
 Known UX dilution: two catalog entries behind the *same* AS still mean two Connect popups
 and (with DCR) two registrations — tokens are keyed `(user_id, mcp_key)`. Acceptable (the

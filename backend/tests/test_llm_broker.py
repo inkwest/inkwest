@@ -51,7 +51,7 @@ def test_base_url_strips_trailing_slash() -> None:
 
 def test_base_url_prefers_dedicated_broker_host() -> None:
     """broker traffic is pod-local and skips the load balancer, while
-    mcp_proxy_base_url stays externally resolvable for OAuth2 redirects."""
+    mcp_proxy_base_url stays on its external host."""
     settings = _settings(
         enabled=True,
         base="https://inkwest.example.private",

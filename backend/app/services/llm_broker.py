@@ -46,8 +46,8 @@ def broker_base_url() -> str | None:
     if not settings.llm_broker_enabled:
         return None
     # Prefer the dedicated broker host when set: broker traffic is pod-local and can skip the
-    # load balancer entirely, while mcp_proxy_base_url must stay externally resolvable for
-    # OAuth2 redirects. Unset ⇒ inherit that host, which is the previous behavior.
+    # load balancer entirely, while mcp_proxy_base_url may stay on an external host.
+    # Unset ⇒ inherit that host, which is the previous behavior.
     base = settings.llm_broker_base_url or settings.mcp_proxy_base_url
     if not base:
         # validate_settings refuses this at boot with the sandbox on; kept as defence in depth.

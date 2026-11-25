@@ -233,24 +233,23 @@ class Settings(BaseSettings):
     # regardless of the image's own HOME env. Set this to your image's home directory.
     sandbox_home: str = "/home/sandbox"
     sandbox_squid_image: str = ""  # squid proxy image
-    # Optional host path bind-mounted read-only as the squid config (empty = baked
-    # into the image). The conf's access_log MUST target the mounted logs dir
+    # Host path, required with the sandbox on, bind-mounted read-only as the squid config.
+    # The conf's access_log MUST target the mounted logs dir
     # (/var/log/squid/access.log), and its allowlist must cover .eks.amazonaws.com +
     # the chosen Claude backend endpoint.
     sandbox_squid_conf: str = ""
-    # Optional host path bind-mounted read-only as the squid error_directory
-    # (/etc/squid/errors): the LLM-parseable error templates in sandbox/errors.
-    # The checked-in squid.conf sets error_directory, so set this whenever
-    # sandbox_squid_conf points at it. Required with the sandbox on: squid FATALs on the
-    # missing error_directory otherwise.
+    # Host path, required with the sandbox on, bind-mounted read-only as the squid
+    # error_directory (/etc/squid/errors): the LLM-parseable error templates in
+    # sandbox/errors. The checked-in squid.conf sets error_directory, so squid FATALs
+    # without it.
     sandbox_squid_errors: str = ""
-    # Optional host path bind-mounted read-only at a DEDICATED /conf.d in the proxy: the
+    # Host path, required with the sandbox on, bind-mounted read-only at a DEDICATED /conf.d
+    # in the proxy: the
     # checked-in squid.conf `include`s /conf.d/*.conf, so local/site-specific ACL fragments
     # (e.g. extra allowed_domains for a VPN) can extend the policy without editing the
     # tracked squid.conf. A dedicated dir (not the image's /etc/squid/conf.d) avoids pulling
     # in the stock image's `http_access allow localnet` and fails CLOSED when unmounted. A
     # committed placeholder keeps the glob non-empty (squid FATALs on a zero-match include).
-    # Empty = not mounted (squid.conf's include then FATALs — set this for the proxy to run).
     sandbox_squid_confd: str = ""
     # Optional resolver for the proxy container (`docker run --dns`). The stock squid
     # image often can't resolve public names via the host's stub resolver — set this
@@ -333,9 +332,10 @@ class Settings(BaseSettings):
     # AS / sent in DCR). Falls back to frontend_url, mirroring connector_redirect_base.
     mcp_oauth_redirect_base: str | None = None
     # Base URL the sandboxed CLI uses to reach the in-app MCP reverse proxy
-    # (app.api.routes.mcp_proxy). MUST be a host the per-conversation squid allowlists and
-    # can route to the backend (Docker host-gateway alias) — NOT 127.0.0.1 (that is the
-    # toolbox itself). Empty disables oauth-entry injection into .claude.json (Increment 2).
+    # (app.api.routes.mcp_proxy). MUST be a host the per-conversation squid lets through
+    # (backend_hosts, sandbox/conf.d/README.md) and can route to the backend, NOT 127.0.0.1
+    # (that is the toolbox itself). Empty disables oauth-entry injection into .claude.json
+    # (Increment 2).
     mcp_proxy_base_url: str = ""
     # Explicit allowlist (comma-separated exact hostnames) of OAuth2 MCP servers permitted to
     # resolve to a non-public address — for internal/VPN-hosted MCP servers behind private DNS.
@@ -345,23 +345,24 @@ class Settings(BaseSettings):
     mcp_oauth_allow_hosts: str = ""
 
     # ==========================================================================
-    # LLM auth broker (claude-cli provider only) — zero model secret in the sandbox.
+    # LLM auth broker (every sandboxed engine): zero model secret in the sandbox.
     # On: the broker route (app.api.routes.llm_proxy) verifies a short-lived opaque grant
     # minted per turn, swaps it for the backend-held aws_bearer_token_bedrock, and forwards
-    # to real Bedrock. The sandbox holds only the grant + the broker base URL (which rides the
-    # SAME host as mcp_proxy_base_url, inheriting its squid allowlist + host-gateway --add-host
-    # — no new egress rule). On by default; inert while sandbox_enabled is off. Off: the real
-    # bearer rides sandbox_env_file into the sandbox, which an Anthropic API key backend
-    # needs (the broker is Bedrock-only). Rollback = flip this off + restore the bearer in
+    # to real Bedrock. The sandbox holds only the grant + the broker base URL, whose host is
+    # llm_broker_base_url, else mcp_proxy_base_url; squid lets it through as a backend_hosts
+    # entry (sentinels seeded, others via a conf.d fragment). On by default; inert while
+    # sandbox_enabled is off. Off: the real bearer rides sandbox_env_file into the sandbox,
+    # which an Anthropic API key backend needs (the broker is Bedrock-only). Rollback = flip
+    # this off + restore AWS_BEARER_TOKEN_BEDROCK and CLAUDE_CODE_USE_BEDROCK in
     # sandbox_env_file (see docs/llm-auth-broker.md §Rollback).
     # ==========================================================================
     llm_broker_enabled: bool = True
     # Base URL the sandbox uses to reach the broker, when it must differ from
     # mcp_proxy_base_url. Empty = inherit that host (today's behavior, one host for both).
-    # Splitting them exists for one reason: mcp_proxy_base_url doubles as the OAuth2 redirect
-    # host in .claude.json, so it MUST stay externally resolvable, while broker traffic is
-    # pod-local and should not leave the pod at all — routing it through the shared load
-    # balancer costs a hairpin, ~15x latency, and a 60s idle cut mid-generation.
+    # Splitting them lets mcp_proxy_base_url stay on an external host (e.g. the ingress) while
+    # broker traffic stays pod-local: routing it through the shared load balancer costs a
+    # hairpin, ~15x latency, and a 60s idle cut mid-generation. The OAuth2 MCP
+    # callback host is mcp_oauth_redirect_base / frontend_url, not this.
     # Set to a self-host sentinel (see sandbox._SELF_HOST_SENTINELS) to reach the backend
     # directly; the sandbox proxy maps it to the backend's own address at provisioning.
     llm_broker_base_url: str = ""
@@ -606,6 +607,11 @@ def validate_settings() -> None:
         if settings.secret_key.strip() in _SECRET_KEY_PLACEHOLDERS:
             raise ValueError(
                 "SECRET_KEY must be changed from the shipped placeholder in production"
+            )
+        # A .env file does not run `$(openssl ...)`: the literal command would be a public key.
+        if "$(" in settings.secret_key or "`" in settings.secret_key:
+            raise ValueError(
+                "SECRET_KEY holds an unexpanded shell command in production; set its output"
             )
         # Security: with OIDC off, get_current_user auto-issues an admin dev user with no
         # credential (dependencies.py). That is a dev-only convenience; in production it means

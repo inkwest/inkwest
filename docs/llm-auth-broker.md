@@ -63,13 +63,15 @@ direct-Anthropic-key shape can be added later without touching the route body.
    refused with a clear error (the agent path 403s — see Restriction).
 3. **A broker host must be set** — the broker base URL is `<host>/api/llm-proxy`, where the
    host is `LLM_BROKER_BASE_URL` when set, else the `MCP_PROXY_BASE_URL` host (one host for
-   both, the previous default). Splitting them keeps model traffic pod-local — the MCP
-   host must stay externally resolvable (OAuth2 redirects) and hairpins through the shared
-   load balancer, whose 60s idle timeout severs a response the model is still preparing.
-   Either way the host must be squid-allowlisted; a sentinel host (see
-   `sandbox._SELF_HOST_SENTINELS`) is additionally mapped to the backend's own address via
-   `--add-host`. If neither is set the backend **refuses to boot** (`validate_settings`), since
-   the only fallback is the real bearer in the sandbox.
+   both, the previous default). Splitting them keeps model traffic pod-local while the MCP
+   host stays external; broker traffic sent there would hairpin through the shared load
+   balancer, whose 60s idle timeout severs a response the model is still preparing. Either way
+   squid must let the host through (see Squid below). Prefer a plain-HTTP host: an `https`
+   backend host must sit in `allowed_domains`, which opens every backend route through it
+   (squid cannot path-filter CONNECT). A sentinel host (see `sandbox._SELF_HOST_SENTINELS`)
+   is additionally mapped to the backend's own address via `--add-host`. If neither is set the
+   backend **refuses to boot** (`validate_settings`), since the only fallback is the real
+   bearer in the sandbox.
 
 > **inkwest-agent engine — rebuild the agent image first.** The agent only routes through the
 > broker if its baked-in `inkwest_agent` honours `bedrock_endpoint_url` (added in
@@ -91,16 +93,40 @@ direct-Anthropic-key shape can be added later without touching the route body.
 
 ## Rollback (fully reversible)
 
-Set `LLM_BROKER_ENABLED=false` **and** restore `AWS_BEARER_TOKEN_BEDROCK` in `sandbox_env_file`.
-The engines stop injecting the per-turn grant, so the sandbox container's base env carries the real bearer from `sandbox_env_file` again (the broker-off behavior). No schema,
-no data migration.
+Set `LLM_BROKER_ENABLED=false` **and** restore `AWS_BEARER_TOKEN_BEDROCK` and
+`CLAUDE_CODE_USE_BEDROCK=1` in `sandbox_env_file` (the commented lines in
+`backend/sandbox.env.example`). The engines stop injecting the per-turn grant and
+`CLAUDE_CODE_USE_BEDROCK`, so the sandbox container's base env carries both from
+`sandbox_env_file` again. No schema, no data migration.
 
-## Squid — nothing to change
+## Squid
 
-The broker shares the `MCP_PROXY_BASE_URL` host (a distinct `/api/llm-proxy` path prefix), so
-it reuses the existing allowlist entry + `--add-host` that `app/services/sandbox.py` already
-writes for the MCP proxy. `.amazonaws.com` stays open at the network level — but with no valid
-Bedrock credential inside the sandbox it is no longer a credentialed Bedrock egress path.
+The sandbox reaches the backend only at `/api/mcp-proxy/` and `/api/llm-proxy/`, over plain
+HTTP; squid denies every other request to a backend host (`ERR_BACKEND_PATH`).
+
+- The sentinel hosts (`host.docker.internal`, `inkwest-backend.internal`) on port 8000 are
+  seeded in `sandbox/squid.conf`: no fragment needed.
+- Another plain-HTTP backend host or port: a fragment in `sandbox/conf.d/` (mounted at
+  `/conf.d/*.conf`), `acl` lines only, never `http_access`:
+  ```
+  acl backend_hosts dstdomain <host>
+  acl backend_ports port <port>
+  ```
+  Hosts and ports are independent: each backend host also gets 8000, the sentinels get the
+  fragment port, always at the two prefixes only.
+- An `https` MCP host is reached by CONNECT (no path visible), so it stays in
+  `allowed_domains`. Never put a plain-HTTP backend host in `allowed_domains`: that opens
+  every route. An `https` backend host has no other option and gets the same exposure; use a
+  plain-HTTP host with `backend_hosts` instead.
+- **Migrating a legacy fragment** (backend in `allowed_domains`, `Safe_ports` widened): replace
+  `acl allowed_domains dstdomain <host>` with `acl backend_hosts dstdomain <host>` and
+  `acl Safe_ports port <port>` with `acl backend_ports port <port>`, then recreate the proxies.
+  Until then a backend on a port other than 80/443 fails closed (`ERR_EGRESS_PORT`); one on
+  80/443 stays fully open and must be migrated too.
+
+`.amazonaws.com` Bedrock hosts stay open at the network level, but with no Bedrock credential
+in the sandbox they are no longer a credentialed egress path. Details:
+`sandbox/conf.d/README.md`.
 
 ## Security model
 
