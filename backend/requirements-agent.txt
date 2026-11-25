@@ -1,7 +1,7 @@
 # Lean runtime dependencies for the standalone inkwest-agent sandbox image.
 #
 # The full inkwest-backend pyproject declares ~25 deps (fastapi, sqlalchemy, asyncpg,
-# anthropic, kubernetes, OTel, …). The carved agent imports NONE of them: Dockerfile.agent
+# anthropic, kubernetes, OTel, …). The carved agent imports NONE of them: agent/Dockerfile
 # COPYs the code and installs ONLY this list, so the image ships no DB ORM, no web stack,
 # and no unused deps. The import/runtime guards (tests/test_agent_{import,runtime}_guard.py)
 # enforce that the agent never reaches the excluded deps. Version floors track pyproject.toml.

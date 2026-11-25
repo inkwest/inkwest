@@ -355,7 +355,7 @@ async def orchestrate_chat_inkwest_agent(
         # the finally's burn_env always revokes it. Both gate on the same broker_base_url() (empty
         # env ⇄ None endpoint). The grant rides connector_env (docker exec -e), OVERRIDING the
         # AWS_BEARER_TOKEN_BEDROCK in sandbox.env so the real key need not live in the sandbox; the
-        # endpoint rides the TurnSpec below. Off ⇒ empty ⇒ today's behavior (real bearer direct).
+        # endpoint rides the TurnSpec below. Off ⇒ empty ⇒ the pre-broker path (real bearer direct).
         # One turn_id for every usage row this turn produces (broker grant + engine fallback).
         broker_env = llm_broker.agent_broker_env(
             user_id, session_uuid, engine=engines.INKWEST_AGENT, turn_id=turn_id

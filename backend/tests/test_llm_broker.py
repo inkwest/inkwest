@@ -36,7 +36,7 @@ def test_base_url_none_when_disabled() -> None:
 
 def test_base_url_none_when_host_unset() -> None:
     with _patch(_settings(enabled=True, base="")):
-        assert llm_broker.broker_base_url() is None  # warns + falls back to direct Bedrock
+        assert llm_broker.broker_base_url() is None  # logs ERROR; no grant, model calls fail
 
 
 def test_base_url_appends_proxy_path() -> None:

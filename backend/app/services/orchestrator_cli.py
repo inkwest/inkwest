@@ -408,7 +408,7 @@ required.
         # — the broker base URL resolves to the host-gateway alias reachable solely from inside
         # the sandbox). The grant + CLAUDE_CODE_USE_BEDROCK + ANTHROPIC_BEDROCK_BASE_URL ride the
         # connector-env channel (docker exec -e), overriding sandbox_env_file so the real
-        # bearer no longer needs to live in the sandbox. Off/local ⇒ empty ⇒ today's behavior.
+        # bearer no longer needs to live in the sandbox. Off/local ⇒ empty ⇒ the pre-broker path.
         # One turn_id for every usage row this turn produces: threaded into the broker grant
         # (each proxied Bedrock call's row carries it) and into the engine-side record_usage
         # fallback, so per-turn aggregation works identically regardless of the source.

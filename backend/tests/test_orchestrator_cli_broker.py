@@ -173,9 +173,8 @@ async def test_no_broker_env_when_disabled() -> None:
 
 @pytest.mark.asyncio
 async def test_broker_enabled_but_base_unset_injects_nothing() -> None:
-    """Enabled but mcp_proxy_base_url empty ⇒ the helper falls back to direct Bedrock: no grant
-    minted, no broker env injected (the warn-and-fallback path, proven end-to-end not just in the
-    helper unit test)."""
+    """Enabled but mcp_proxy_base_url empty ⇒ no grant minted, no broker env injected (the
+    unwired path, proven end-to-end not just in the helper unit test)."""
     capture: dict = {}
     await _run(_settings(broker_enabled=True, base=""), capture)
     assert capture["extra_env"] is None  # connector env empty + no broker env

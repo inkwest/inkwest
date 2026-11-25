@@ -1,6 +1,6 @@
 # 007 — Sandbox and LLM broker hardening
 
-**Status**: in progress
+**Status**: shipped
 **Requested by**: Damien Degois
 **Date**: 2026-11-24
 
@@ -54,7 +54,7 @@ MR 2, cleanup: stale `Dockerfile.agent` references and sandbox/broker "today's b
 ## Acceptance criteria
 
 - [ ] ~~**AC1** Both defaults true.~~ Merged into AC2.
-- [ ] **AC2** With `SANDBOX_ENABLED` / `LLM_BROKER_ENABLED` absent from env and env file, both load
+- [x] **AC2** With `SANDBOX_ENABLED` / `LLM_BROKER_ENABLED` absent from env and env file, both load
   as true. Settings strip leading/trailing whitespace from every setting this AC requires and from
   `SANDBOX_ENV_FILE`, without raising; whitespace-only counts as unset (a padded valid env-file path
   still works). With the sandbox on, boot fails when the toolbox image,
@@ -66,11 +66,11 @@ MR 2, cleanup: stale `Dockerfile.agent` references and sandbox/broker "today's b
   agent engines need the sandbox, and a Claude turn would silently run on the unsandboxed CLI the
   operator did not enable (a test pins that fallback first). The suggested opt-out is a CLI-only
   configuration, tested as a change that boots and routes a Claude turn to `claude-cli`.
-- [ ] **AC3** `APP_ENV=production` with `SECRET_KEY` equal (after stripping) to the code default,
+- [x] **AC3** `APP_ENV=production` with `SECRET_KEY` equal (after stripping) to the code default,
   to the placeholder in the root `.env.example`, or to the `SECRET_KEY` default in
   `docker-compose.yml` fails boot. The test reads both files, not a copy of their strings; a valid
   production key and a development placeholder still boot.
-- [ ] **AC4** `LLM_BROKER_BASE_URL` and `MCP_PROXY_BASE_URL` are stripped at load, and when set must
+- [x] **AC4** `LLM_BROKER_BASE_URL` and `MCP_PROXY_BASE_URL` are stripped at load, and when set must
   be `http` or `https` with no userinfo, no empty port, a port in 1-65535 if given, no query or
   fragment (empty `?` or `#` included), and no whitespace or control character inside. The host is
   checked as an IP literal first (bracketed for IPv6), otherwise as a DNS name: labels 1-63 chars of
@@ -82,7 +82,7 @@ MR 2, cleanup: stale `Dockerfile.agent` references and sandbox/broker "today's b
   MCP URL next to an in-pod broker URL pass through their consumers; `a..b`, `-a`, `a_b`,
   `10.0.0.256` and `localhost` fail.
 - [ ] ~~**AC5** Strip at load.~~ Merged into AC2 and AC4.
-- [ ] **AC6** One validator, run at boot and before each container is provisioned, refuses
+- [x] **AC6** One validator, run at boot and before each container is provisioned, refuses
   (broker+sandbox on) a `sandbox_env_file` that sets or bare-names a model credential:
   `AWS_BEARER_TOKEN_BEDROCK`, `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`,
   `CLAUDE_CODE_OAUTH_TOKEN`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`; with the broker off those <!-- pragma: allowlist secret -->
@@ -91,14 +91,14 @@ MR 2, cleanup: stale `Dockerfile.agent` references and sandbox/broker "today's b
   missing, unreadable, a directory or not UTF-8 fails closed, and no value, raw file byte or record
   copied from Docker's own error reaches an error or traceback. The test declares the six keys
   itself, covers each assigned and bare, and covers the sandbox-on/broker-off cell.
-- [ ] **AC7** The broker single-worker check runs in `validate_settings`. With metrics on and
+- [x] **AC7** The broker single-worker check runs in `validate_settings`. With metrics on and
   otherwise valid settings, `WEB_CONCURRENCY>1` with broker+sandbox on fails before the metrics
   server, DB init, pubsub listener and orphan reap run. Two workers with either flag off and an
   empty OAuth2 MCP catalog boot; a populated catalog still trips the OAuth2 guard. These lifespan
   tests run the real `validate_settings`, and the single-worker success test (both flags on) turns
   red if the `> 1` boundary moves. No doc or comment claims an unconditional worker guard or places
   the broker guard in the lifespan.
-- [ ] **AC8** Squid example policy:
+- [x] **AC8** Squid example policy:
   - `squid.conf` declares the backend host and port ACLs before `include /conf.d/*.conf`, seeded
     with the `sandbox._SELF_HOST_SENTINELS` hosts and port 8000 (a pytest asserts the set equals
     the constant). Generic traffic is gated by a port ACL defined only in `squid.conf` (80, 443),
@@ -126,7 +126,7 @@ MR 2, cleanup: stale `Dockerfile.agent` references and sandbox/broker "today's b
     allow and one deny per rule class, and one encoded dot-segment under an allowed prefix. Each denial fixture also shows an allowed prefix reaching the
     stub.
 - [ ] ~~**AC9** Sandbox env template.~~ Merged into AC11.
-- [ ] **AC10** In both compose files, every forwarded `Settings` key whose compose default is empty
+- [x] **AC10** In both compose files, every forwarded `Settings` key whose compose default is empty
   (`${VAR:-}`) uses the bare form (`- VAR`); a pytest parses both files and fails on any
   `${<Settings key>:-}`. Precedence, documented in the templates: an `=` entry in compose wins over
   `backend/.env`; a bare entry takes the shell or root `.env` value when set and otherwise falls
@@ -139,7 +139,7 @@ MR 2, cleanup: stale `Dockerfile.agent` references and sandbox/broker "today's b
   dummy values for the `${VAR:?}` inputs), drops `null` entries, loads `Settings` and checks
   representative keys of each precedence kind; the production flags stay false with `true` in the
   shell.
-- [ ] **AC11** Templates and operator docs match the code, checked by one test: the rendered
+- [x] **AC11** Templates and operator docs match the code, checked by one test: the rendered
   `docker-compose.yml` env plus `backend/.env.example` as dotenv and a copied
   `backend/sandbox.env.example` pass `Settings` and `validate_settings` in three cells, each
   asserting the effective flags: the shipped default (sandbox off), then the template's documented
@@ -164,7 +164,7 @@ MR 2, cleanup: stale `Dockerfile.agent` references and sandbox/broker "today's b
     stock pages;
   - both standalone `uvicorn` commands (`QUICKSTART.md`, `backend/README.md`) set
     `SANDBOX_ENABLED=false`.
-- [ ] **AC12** `scripts/sandbox-pull.sh`, tested with stubbed `aws` and `docker` on `PATH` and
+- [x] **AC12** `scripts/sandbox-pull.sh`, tested with stubbed `aws` and `docker` on `PATH` and
   replaying the template's enable sequence (image set, sandbox still off): a private ECR registry
   logs in, in its region, before pulling; `ghcr.io/…` pulls without `aws`; a local image keeps the
   inspect path; a quoted image pulls the unquoted ref; no image configured (blank, whitespace-only,

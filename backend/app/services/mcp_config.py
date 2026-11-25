@@ -213,7 +213,7 @@ def build_session_static_servers(
     sandbox; the broker injects them server-side (see :mod:`app.api.routes.mcp_proxy`). A stdio
     server is emitted verbatim (it runs a local process in the sandbox — no upstream URL to
     broker). When the broker isn't wired (no ``base``) or there is no ``user_id`` to bind a token
-    to, EVERY entry falls back to verbatim — today's behavior (creds in the container).
+    to, EVERY entry falls back to verbatim, the pre-broker path (creds in the container).
 
     Mirrors :func:`_oauth_proxy_servers`' stable-JWT reuse so an unchanged selection stays a
     no-op write on the CLI's persistent ``.claude.json``.

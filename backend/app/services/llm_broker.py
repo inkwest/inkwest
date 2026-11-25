@@ -52,14 +52,13 @@ def broker_base_url() -> str | None:
     if not base:
         # validate_settings refuses this at boot with the sandbox on; kept as defence in depth.
         # Enabled but unreachable: the sandbox can't egress to a broker that has no host (the
-        # squid allowlist + --add-host both key off the broker host). Fall back to direct
-        # Bedrock rather than break model calls — but this RE-EXPOSES the real bearer in the
-        # sandbox env-file (the exact posture the broker removes), so log at ERROR (alertable),
-        # not WARNING: a misconfiguration here is a silent security regression, not a hiccup.
+        # squid allowlist + --add-host both key off the broker host). No grant is injected and
+        # validate_sandbox_env_file keeps model keys out of sandbox_env_file while the broker is
+        # on, so the sandbox holds no model credential: every model call fails. ERROR, not
+        # WARNING, so the outage is alertable.
         logger.error(
             "llm_broker_enabled but neither llm_broker_base_url nor mcp_proxy_base_url is set; "
-            "broker NOT wired — falling back to the real Bedrock bearer in the sandbox "
-            "(credential re-exposed)"
+            "broker NOT wired, the sandbox has no model credential: model calls will fail"
         )
         return None
     return f"{base.rstrip('/')}/api/llm-proxy"
@@ -74,10 +73,11 @@ def cli_broker_env(
     """Env that routes the Claude CLI's Bedrock calls through the broker (claude-cli engine).
 
     ``engine``/``turn_id`` come from the orchestrator (it knows the resolved engine and owns
-    the per-turn id) and attribute the broker's usage rows. Empty when the broker is
-    off/misconfigured ⇒ the CLI uses whatever ``sandbox_env_file`` provides (today's
-    behavior). Injected via ``docker exec -e``, so these override the env-file values for
-    this turn's process without rebuilding the container.
+    the per-turn id) and attribute the broker's usage rows. Empty when the broker is off
+    ⇒ the pre-broker path (real bearer from ``sandbox_env_file``); misconfigured ⇒ no model
+    credential in the sandbox, since a model key in the env file is refused. Injected via
+    ``docker exec -e``, so these override the env-file values for this turn's process without
+    rebuilding the container.
     """
     base = broker_base_url()
     if base is None:
