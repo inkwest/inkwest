@@ -230,45 +230,47 @@ def test_mode_000_env_file_fails_without_calls(tmp_path: Path) -> None:
 
 K = "SANDBOX_TOOLBOX_IMAGE"
 PARITY = {
-    "export": (f"export {K}=ghcr.io/x/y:1", False, True, False),
-    "export-padded": (f"export \t{K}=ghcr.io/x/y:1", False, True, False),
-    "inline-comment": (f"{K}=ghcr.io/x/y:1 # pinned", False, True, False),
-    "inline-comment-tab": (f"{K}=ghcr.io/x/y:1\t# pinned", False, True, False),
-    "hash-no-space-kept": (f"{K}=ghcr.io/x/y:1#c", False, True, False),
-    "dq-comment": (f'{K}="ghcr.io/x/y:1" # pinned', False, True, False),
-    "sq-comment": (f"{K}='ghcr.io/x/y:1' # pinned", False, True, False),
-    "dq-comment-no-space": (f'{K}="ghcr.io/x/y:1"#c', False, True, False),
-    "dq-junk-ignored": (f'{K}="ghcr.io/x/y:1"junk', False, True, False),
-    "sq-junk-keeps-previous": (f"{K}=ghcr.io/a:1\n{K}='ghcr.io/b:2' junk", False, True, False),
-    "duplicate-last-wins": (f"{K}=ghcr.io/a:1\n{K}=ghcr.io/b:2", False, True, False),
-    "duplicate-last-blank": (f"{K}=ghcr.io/a:1\n{K}=", False, True, False),
-    "no-trailing-newline": (f"{K}=ghcr.io/x/y:1", False, False, False),
-    "dq-no-trailing-newline": (f'{K}="ghcr.io/x/y:1"', False, False, False),
-    "crlf": (f"{K}=ghcr.io/x/y:1", True, True, False),
-    "crlf-dq": (f'{K}="ghcr.io/x/y:1"', True, True, False),
-    "crlf-comment": (f"{K}=ghcr.io/x/y:1 # pinned", True, True, False),
-    "padding": (f"  {K}  =  ghcr.io/x/y:1  ", False, True, False),
-    "padding-sq": (f"{K}= 'ghcr.io/x/y:1'", False, True, False),
-    "blank-then-comment": (f"{K}= # set me", False, True, False),
-    "tab-then-comment": (f"{K}=\t#c", False, True, False),
-    "hash-value-kept": (f"{K}=#x", False, True, False),
-    "lowercase-key": (f"{K.lower()}=ghcr.io/x/y:1", False, True, False),
-    "mixed-case-key": ("Sandbox_Toolbox_Image=ghcr.io/x/y:1", False, True, False),
-    "case-duplicate-last-wins": (f"{K}=ghcr.io/a:1\n{K.lower()}=ghcr.io/b:2", False, True, False),
-    "upper-export-ignored": (f"EXPORT {K}=ghcr.io/x/y:1", False, True, False),
-    "bom-first-line": (f"{K}=ghcr.io/x/y:1", False, True, True),
-    "bom-crlf-dq": (f'{K}="ghcr.io/x/y:1"', True, True, True),
-    "bare-key-clears": (f"{K}=ghcr.io/a:1\n{K}", False, True, False),
-    "dq-inner-spaces": (f'{K}=" ghcr.io/a:1 "', False, True, False),
-    "sq-whitespace-only": (f"{K}='  '", False, True, False),
+    "export": (f"export {K}=ghcr.io/x/y:1", False, True),
+    "export-padded": (f"export \t{K}=ghcr.io/x/y:1", False, True),
+    "inline-comment": (f"{K}=ghcr.io/x/y:1 # pinned", False, True),
+    "inline-comment-tab": (f"{K}=ghcr.io/x/y:1\t# pinned", False, True),
+    "inline-comment-non-ascii": (f"{K}=ghcr.io/x/y:1 # caf\u00e9", False, True),
+    "hash-no-space-kept": (f"{K}=ghcr.io/x/y:1#c", False, True),
+    "dq-comment": (f'{K}="ghcr.io/x/y:1" # pinned', False, True),
+    "sq-comment": (f"{K}='ghcr.io/x/y:1' # pinned", False, True),
+    "dq-comment-no-space": (f'{K}="ghcr.io/x/y:1"#c', False, True),
+    "dq-junk-ignored": (f'{K}="ghcr.io/x/y:1"junk', False, True),
+    "sq-junk-keeps-previous": (f"{K}=ghcr.io/a:1\n{K}='ghcr.io/b:2' junk", False, True),
+    "duplicate-last-wins": (f"{K}=ghcr.io/a:1\n{K}=ghcr.io/b:2", False, True),
+    "duplicate-last-blank": (f"{K}=ghcr.io/a:1\n{K}=", False, True),
+    "no-trailing-newline": (f"{K}=ghcr.io/x/y:1", False, False),
+    "dq-no-trailing-newline": (f'{K}="ghcr.io/x/y:1"', False, False),
+    "crlf": (f"{K}=ghcr.io/x/y:1", True, True),
+    "crlf-dq": (f'{K}="ghcr.io/x/y:1"', True, True),
+    "crlf-comment": (f"{K}=ghcr.io/x/y:1 # pinned", True, True),
+    "padding": (f"  {K}  =  ghcr.io/x/y:1  ", False, True),
+    "padding-sq": (f"{K}= 'ghcr.io/x/y:1'", False, True),
+    "space-then-hash": (f"{K}= # set me", False, True),
+    "tab-then-hash": (f"{K}=\t#c", False, True),
+    "hash-value-kept": (f"{K}=#x", False, True),
+    "space-hash-then-comment": (f"{K}= #a #b", False, True),
+    "lowercase-key": (f"{K.lower()}=ghcr.io/x/y:1", False, True),
+    "mixed-case-key": ("Sandbox_Toolbox_Image=ghcr.io/x/y:1", False, True),
+    "case-duplicate-last-wins": (f"{K}=ghcr.io/a:1\n{K.lower()}=ghcr.io/b:2", False, True),
+    "upper-export-ignored": (f"EXPORT {K}=ghcr.io/x/y:1", False, True),
+    "bare-key-clears": (f"{K}=ghcr.io/a:1\n{K}", False, True),
+    "bare-key-hash-comment": (f"{K}=ghcr.io/a:1\n{K} # note", False, True),
+    "bare-key-hash-nospace": (f"{K}=ghcr.io/a:1\n{K}#note", False, True),
+    "sq-key": (f"{K}=ghcr.io/a:1\n'{K}'=ghcr.io/b:1", False, True),
+    "dq-inner-spaces": (f'{K}=" ghcr.io/a:1 "', False, True),
+    "sq-whitespace-only": (f"{K}='  '", False, True),
 }
 
 
-@pytest.mark.parametrize(("snippet", "crlf", "final_newline", "bom"), PARITY.values(), ids=PARITY)
-def test_image_parsing_matches_python_dotenv(
-    tmp_path: Path, snippet: str, crlf: bool, final_newline: bool, bom: bool
-) -> None:
-    """007-AC12: the script reads the ref pydantic-settings reads (dotenv_values, any key case)."""
+def _template_with(
+    tmp_path: Path, snippet: str, crlf: bool = False, final_newline: bool = True, bom: bool = False
+) -> Path:
+    """The template minus its image line, with `snippet` last (or first, behind a BOM)."""
     lines = [x for x in TEMPLATE.read_text().splitlines() if x != f"{K}="]
     lines = ["\ufeff" + snippet, *lines] if bom else [*lines, snippet]
     text = "\n".join(lines) + ("\n" if final_newline else "")
@@ -276,6 +278,15 @@ def test_image_parsing_matches_python_dotenv(
         text = text.replace("\n", "\r\n")
     env_file = tmp_path / ".env"
     env_file.write_bytes(text.encode())
+    return env_file
+
+
+@pytest.mark.parametrize(("snippet", "crlf", "final_newline"), PARITY.values(), ids=PARITY)
+def test_image_parsing_matches_python_dotenv(
+    tmp_path: Path, snippet: str, crlf: bool, final_newline: bool
+) -> None:
+    """007-AC12: the script reads the ref pydantic-settings reads (dotenv_values, any key case)."""
+    env_file = _template_with(tmp_path, snippet, crlf, final_newline)
     # Same key folding as pydantic-settings' parse_env_vars with case_sensitive=False.
     loaded = {k.lower(): v for k, v in dotenv_values(env_file).items()}
     expected = loaded.get(K.lower()) or ""
@@ -302,4 +313,68 @@ def test_dollar_in_image_fails_without_calls(tmp_path: Path, line: str) -> None:
     proc, calls = _run(tmp_path, _env_file(tmp_path, line))
     assert proc.returncode == 1
     assert "contains '$'" in proc.stderr
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    "line",
+    [f"{K}=ghcr.io/a:1\u00a0#c", f"{K}=ghcr.io/caf\u00e9:1", f"{K}=ghcr.io/a:1\x01"],
+    ids=["nbsp-hash", "non-ascii-letter", "control-char"],
+)
+def test_non_ascii_image_fails_without_calls(tmp_path: Path, line: str) -> None:
+    """007-AC12: a non-ASCII or control byte in the ref fails with a clear error, no calls."""
+    proc, calls = _run(tmp_path, _env_file(tmp_path, line))
+    assert proc.returncode == 1
+    assert "non-ASCII or control character" in proc.stderr
+    assert calls == []
+
+
+BAD_KEY_LINES = {
+    "nbsp-before-eq": (f"{K}=a:1\n{K}\u00a0=b:1", False, False, {}),
+    "nbsp-before-key": (f"\u00a0{K}=b:1", False, False, {}),
+    "nbsp-after-export": (f"export\u00a0{K}=b:1", False, False, {}),
+    "unit-separator": (f"{K}\x1f=b:1", False, False, {}),
+    "bom-before-key": (f"{K}=b:1", True, False, {}),
+    "bom-before-key-crlf-dq": (f'{K}="b:1"', True, True, {}),
+    "nbsp-hash-utf8-locale": (f"{K}=b:1\u00a0#c", False, False, {"LC_ALL": "C.UTF-8"}),
+}
+
+
+@pytest.mark.parametrize(
+    ("snippet", "bom", "crlf", "extra"), BAD_KEY_LINES.values(), ids=BAD_KEY_LINES
+)
+def test_key_line_with_bad_byte_fails_naming_line(
+    tmp_path: Path, snippet: str, bom: bool, crlf: bool, extra: dict[str, str]
+) -> None:
+    """007-AC12: a key line with a byte outside printable ASCII fails, naming file:line only.
+
+    The backend ignores such a key (BOM, no-break space) or reads it differently; refusing is
+    the safer difference. The line is found byte-wise, whatever the caller's locale.
+    """
+    env_file = _template_with(tmp_path, snippet, crlf=crlf, bom=bom)
+    bad = re.compile(r"[^\t\r\x20-\x7e]")
+    lines = env_file.read_text().split("\n")
+    line_no = next(
+        i
+        for i, x in enumerate(lines, 1)
+        if K in x.upper() and bad.search(x) and not x.lstrip().startswith("#")
+    )
+    proc, calls = _run(tmp_path, env_file, **extra)
+    assert proc.returncode == 1
+    assert f"{env_file}:{line_no}: " in proc.stderr
+    assert "non-ASCII or control character" in proc.stderr
+    assert "b:1" not in proc.stderr
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    "line",
+    [f"{K}='ghcr.io/b\\'c:1'", f'{K}="ghcr.io/a\\n:1"'],
+    ids=["sq-escaped-quote", "dq-backslash-n"],
+)
+def test_backslash_in_quoted_image_fails_without_calls(tmp_path: Path, line: str) -> None:
+    """007-AC12: a backslash inside a quoted value (an escape for the backend) fails, no calls."""
+    proc, calls = _run(tmp_path, _env_file(tmp_path, line))
+    assert proc.returncode == 1
+    assert "contains a backslash" in proc.stderr
     assert calls == []

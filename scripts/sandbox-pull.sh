@@ -19,10 +19,10 @@ readonly ENV_FILE="${SANDBOX_PULL_ENV_FILE:-backend/.env}"
 # Private ECR host (standard, FIPS, dual-stack); the region comes from the host so the login
 # always matches the registry.
 readonly ECR_HOST_RE='^[0-9]{12}\.dkr(\.ecr(-fips)?|-ecr)\.([a-z0-9-]+)\.(amazonaws\.com(\.cn)?|on\.aws)$'
-readonly KEY_RE='^[[:space:]]*(export[[:space:]]+)?([^=#[:space:]]+)[[:space:]]*(=(.*))?$'
+readonly KEY_RE="^[[:space:]]*(export[[:space:]]+)?('([^']+)'|[^'=#[:space:]][^=#[:space:]]*)[[:space:]]*(=(.*)|#.*)?\$"
 readonly DQ_RE='^"([^"]*)"[[:space:]]*(#.*)?$'
 readonly SQ_RE="^'([^']*)'[[:space:]]*(#.*)?\$"
-readonly BOM=$'\357\273\277'
+readonly BAD_BYTE_RE=$'[^\t\r[:print:]]'
 
 trim() {
   local s="$1"
@@ -31,44 +31,65 @@ trim() {
   printf '%s' "$s"
 }
 
-# pydantic-settings matches env file keys case-insensitively.
-is_image_key() {
+# Case-insensitive glob match of $1 against the pattern $2: pydantic-settings folds key case.
+nocase_match() {
   local rc=0 was=0
   shopt -q nocasematch && was=1
   shopt -s nocasematch
-  [[ "$1" == SANDBOX_TOOLBOX_IMAGE ]] || rc=1
+  # shellcheck disable=SC2053 # $2 is a glob on purpose
+  [[ "$1" == $2 ]] || rc=1
   (( was )) || shopt -u nocasematch
   return "$rc"
 }
 
-# Reads the ref the way python-dotenv (pydantic-settings' loader) does for the shapes an image
-# ref takes: leading BOM, optional `export`, any key case, last line wins (a bare `KEY` clears
-# it), ` # comment` cut from an unquoted value, a quoted value kept verbatim and ignored when
-# followed by anything but a comment. Escapes inside quotes are not handled.
+# Byte-wise (C locale): anything outside printable ASCII.
+has_non_ascii() {
+  local LC_ALL=C
+  [[ "$1" == *[![:print:]]* ]]
+}
+
+# Reads the ref the way the locked python-dotenv (pydantic-settings' loader, see uv.lock) does for
+# the shapes an image ref takes: optional `export`, optional single quotes around the key, any key
+# case, last line wins (a bare `KEY` or `KEY # note` clears it), an unquoted value left-trimmed
+# then cut at the first whitespace + `#`, a quoted value kept verbatim and ignored when followed
+# by anything but a comment. Refused instead, as the backend would read them differently: a
+# non-comment line holding the key and a byte outside printable ASCII, tab or CR (a BOM or a
+# no-break space next to the key, which the backend then ignores), and a backslash inside quotes.
 read_image() {
-  local line key raw trimmed value="" first=1
+  # Byte-wise matching whatever the caller's locale.
+  local LC_ALL=C
+  local line head key raw trimmed value="" n=0
   [[ -e "$ENV_FILE" ]] || return 0
   if [[ ! -f "$ENV_FILE" || ! -r "$ENV_FILE" ]]; then
     echo "error: $ENV_FILE is not a readable file (set SANDBOX_PULL_ENV_FILE)" >&2
     return 1
   fi
   while IFS= read -r line || [[ -n "$line" ]]; do
-    if [[ -n "$first" ]]; then
-      line="${line#"$BOM"}"
-      first=""
+    n=$((n + 1))
+    # Only the part before an inline comment matters: dotenv drops the comment.
+    head="${line%%[[:space:]]#*}"
+    if [[ ! "$line" =~ ^[[:space:]]*# && "$head" =~ $BAD_BYTE_RE ]] \
+      && nocase_match "$head" "*SANDBOX_TOOLBOX_IMAGE*"; then
+      echo "error: $ENV_FILE:$n: a SANDBOX_TOOLBOX_IMAGE line contains a non-ASCII or" \
+        "control character" >&2
+      return 1
     fi
     [[ "$line" =~ $KEY_RE ]] || continue
-    key="${BASH_REMATCH[2]}"
-    raw="${BASH_REMATCH[4]}"
-    is_image_key "$key" || continue
-    # Cut the comment before trimming: `KEY= # note` is empty, `KEY=#x` is the value `#x`.
+    key="${BASH_REMATCH[3]:-${BASH_REMATCH[2]}}"
+    raw="${BASH_REMATCH[5]}"
+    nocase_match "$key" SANDBOX_TOOLBOX_IMAGE || continue
+    # The comment cut runs after the left trim: `KEY= # note` is the value `# note`.
     trimmed="$(trim "$raw")"
     if [[ "$trimmed" == [\"\']* ]]; then
+      if [[ "$trimmed" == *\\* ]]; then
+        echo "error: $ENV_FILE:$n: a quoted SANDBOX_TOOLBOX_IMAGE value contains a backslash" >&2
+        return 1
+      fi
       if [[ "$trimmed" =~ $DQ_RE || "$trimmed" =~ $SQ_RE ]]; then
         value="${BASH_REMATCH[1]}"
       fi
     else
-      value="$(trim "${raw%%[[:space:]]#*}")"
+      value="$(trim "${trimmed%%[[:space:]]#*}")"
     fi
   done < "$ENV_FILE" || return 1
   printf '%s' "$value"
@@ -80,6 +101,11 @@ readonly IMAGE
 # pulls a different ref than the backend runs.
 if [[ "$IMAGE" == *'$'* ]]; then
   echo "error: SANDBOX_TOOLBOX_IMAGE in $ENV_FILE contains '\$': write the image ref literally" >&2
+  exit 1
+fi
+# Before the whitespace check, so no control byte is echoed and the result is locale-free.
+if has_non_ascii "$IMAGE"; then
+  echo "error: SANDBOX_TOOLBOX_IMAGE in $ENV_FILE contains a non-ASCII or control character" >&2
   exit 1
 fi
 # The backend keeps spaces inside quotes; no valid image ref has any.
