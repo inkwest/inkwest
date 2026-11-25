@@ -5,7 +5,7 @@ runtime import in the agent could be added to the code but forgotten in the lean
 — and the image would only break at runtime (the import guard catches *forbidden*
 deps, not *missing-needed* ones). This closes that gap: build a venv with ONLY
 requirements-agent.lock installed, put the COPYed code on PYTHONPATH (mirroring how
-Dockerfile.agent runs it — package not pip-installed), and drive a full tool-using
+agent/Dockerfile runs it — package not pip-installed), and drive a full tool-using
 turn. A dep the agent imports but the lean list omits surfaces here as an ImportError,
 not in production.
 

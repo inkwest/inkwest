@@ -226,7 +226,7 @@ class Settings(BaseSettings):
     sandbox_docker_path: str = "docker"
     sandbox_toolbox_image: str = ""  # claude-toolbox image (claude + kubectl + aws)
     # Image the broker spawns the inkwest-agent worker in (P1.3). Empty = reuse
-    # sandbox_toolbox_image (the toolbox bakes the agent in — see backend/Dockerfile.agent); set this to point at a dedicated agent image later (decision #6).
+    # sandbox_toolbox_image (the toolbox bakes the agent in, see agent/Dockerfile); set this to point at a dedicated agent image later (decision #6).
     sandbox_agent_image: str = ""
     # The sandbox container's HOME. Claude Code state (durable, for --resume) and the creds
     # tmpfs are anchored here, and CLAUDE_CONFIG_DIR is set to <home>/.claude so it works
@@ -358,7 +358,7 @@ class Settings(BaseSettings):
     # ==========================================================================
     llm_broker_enabled: bool = True
     # Base URL the sandbox uses to reach the broker, when it must differ from
-    # mcp_proxy_base_url. Empty = inherit that host (today's behavior, one host for both).
+    # mcp_proxy_base_url. Empty = inherit that host (one host for both).
     # Splitting them lets mcp_proxy_base_url stay on an external host (e.g. the ingress) while
     # broker traffic stays pod-local: routing it through the shared load balancer costs a
     # hairpin, ~15x latency, and a 60s idle cut mid-generation. The OAuth2 MCP
@@ -696,8 +696,8 @@ def validate_settings() -> None:
                 "broker streams to bedrock-runtime.<region>); set LLM_BROKER_ENABLED=false to "
                 "keep the model key in SANDBOX_ENV_FILE instead"
             )
-        # Without a host, llm_broker.broker_base_url() falls back to the real bearer in the
-        # sandbox on every turn: the exposure the broker removes. Refuse that at boot.
+        # Without a host, llm_broker.broker_base_url() injects no grant and the env file may
+        # hold no model key (checked below), so every model call would fail. Refuse at boot.
         if not (settings.llm_broker_base_url or settings.mcp_proxy_base_url):
             raise ValueError(
                 "LLM_BROKER_BASE_URL or MCP_PROXY_BASE_URL is required when LLM_BROKER_ENABLED "

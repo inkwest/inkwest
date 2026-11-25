@@ -70,8 +70,8 @@ direct-Anthropic-key shape can be added later without touching the route body.
    backend host must sit in `allowed_domains`, which opens every backend route through it
    (squid cannot path-filter CONNECT). A sentinel host (see `sandbox._SELF_HOST_SENTINELS`)
    is additionally mapped to the backend's own address via `--add-host`. If neither is set the
-   backend **refuses to boot** (`validate_settings`), since the only fallback is the real
-   bearer in the sandbox.
+   backend **refuses to boot** (`validate_settings`): no grant would reach the sandbox and
+   the env file is refused if it carries a model key, so every model call would fail.
 
 > **inkwest-agent engine — rebuild the agent image first.** The agent only routes through the
 > broker if its baked-in `inkwest_agent` honours `bedrock_endpoint_url` (added in

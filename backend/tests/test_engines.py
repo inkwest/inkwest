@@ -380,7 +380,7 @@ def test_validate_settings_names_both_missing_images():
 
 
 def test_validate_settings_requires_broker_host_when_broker_on():
-    # No host = broker_base_url() falls back to the real bearer in the sandbox every turn.
+    # No host = no grant and no model key in the sandbox: every model call would fail.
     from app.core import config as config_mod
 
     stub = _validate_settings_stub(
