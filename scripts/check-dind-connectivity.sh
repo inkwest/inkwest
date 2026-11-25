@@ -108,6 +108,7 @@ din run -d --name "${TAG}_box" --network "${TAG}_int" \
 box() { din exec "${TAG}_box" "$@"; }
 
 rc=0
+egress_probed=1
 is_ip() { [[ "$1" =~ ^[0-9]+(\.[0-9]+){3}$ ]]; }
 
 # --- 1. DNS ---
@@ -155,7 +156,11 @@ hdr="$(box curl -sS -D - -o /dev/null --max-time 12 "${SCHEME}://${TARGET}/" 2>/
 code="$(printf '%s\n' "$hdr" | awk '/^HTTP\/[0-9]/{c=$2} END{print c}' | tr -dc '0-9')"
 squid_err="$(printf '%s\n' "$hdr" | awk -F': ' 'tolower($1)=="x-squid-error"{e=$2} END{print e}' | tr -d '\r')"
 case "$squid_err" in
-  *ERR_ACCESS_DENIED*|*ERR_PORT_BLOCKED*)
+  *ERR_BACKEND_PATH*)
+    # squid denies before forwarding, so the backend itself was never reached.
+    echo "[3/3] egress   : SKIP egress not probed (backend host: only /api/mcp-proxy/ and /api/llm-proxy/ over plain http are reachable)"
+    egress_probed=0 ;;
+  *ERR_ACCESS_DENIED*|*ERR_PORT_BLOCKED*|*ERR_EGRESS_PORT*)
     echo "[3/3] egress   : DENIED by allowlist (HTTP $code, $squid_err) — target not permitted in squid.conf / conf.d"; rc=1 ;;
   *ERR_DNS_FAIL*)
     echo "[3/3] egress   : FAIL DNS (squid could not resolve, $squid_err) — check the resolver (SANDBOX_PROXY_DNS)"; rc=1 ;;
@@ -172,7 +177,9 @@ case "$squid_err" in
 esac
 
 echo
-if [[ "$rc" -eq 0 ]]; then
+if [[ "$rc" -eq 0 && "$egress_probed" -eq 0 ]]; then
+  echo "RESULT: DNS/route OK — egress not probed."
+elif [[ "$rc" -eq 0 ]]; then
   echo "RESULT: reachable — all layers OK."
 else
   echo "RESULT: NOT reachable — see the failing layer above (DNS / route / egress)."
