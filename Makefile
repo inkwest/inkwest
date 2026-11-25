@@ -29,7 +29,7 @@ startup:
 		else echo ">> startup.d: skip (not executable) $$f"; fi; \
 	done
 
-# Sandbox: ECR-login + pull the toolbox image directly inside dind (incremental layers)
+# Sandbox: pull the toolbox image into dind (ECR login only for a private ECR registry)
 sandbox-pull:
 	./scripts/sandbox-pull.sh
 

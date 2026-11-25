@@ -114,9 +114,10 @@ Flow:
 4. **Proxy.** The CLI's MCP calls hit `/api/mcp-proxy/{key}/` through the per-conversation
    squid; the proxy verifies the internal JWT, refreshes the upstream token if needed
    (single-flight per user+key), swaps the `Authorization` header, and streams the response.
-   Reachability: the CLI egresses only via squid, so `MCP_PROXY_BASE_URL`'s host must be
-   squid-allowlisted (`sandbox/squid.conf`) and routed to the backend over the Docker
-   host-gateway (added automatically as `--add-host` on the squid container).
+   Reachability: the CLI egresses only via squid, so `MCP_PROXY_BASE_URL`'s host must be a
+   squid backend host (seeded sentinels, or a `backend_hosts` fragment:
+   `sandbox/conf.d/README.md`) and routed to the backend (a sentinel is mapped by `--add-host`
+   on the squid container).
 5. **Reconnect.** An enabled oauth grant that is missing/expired/revoked is skipped at
    injection and emits an `mcp_auth_required` event, surfacing an in-conversation **Reconnect**
    banner (`McpInlineNotice`) instead of the tools silently vanishing.
@@ -126,8 +127,8 @@ Lifecycle events are audited in `connector_audit_log` (`connector="mcp"`,
 
 `MCP_OAUTH_REDIRECT_BASE` fixes the callback base (defaults to `FRONTEND_URL`); it must match
 what is registered at the AS / sent in DCR. `MCP_PROXY_BASE_URL` is the host the sandboxed CLI
-uses to reach the proxy — squid-allowlisted + host-gateway-routable, **not** `127.0.0.1`;
-unset disables oauth injection.
+uses to reach the proxy, unrelated to the callback: a squid backend host routed to the
+backend, **not** `127.0.0.1`; unset disables oauth injection.
 
 > **Single-replica / session affinity required (operational).** The per-user DEK and the
 > in-flight token live in the serving process's RAM (browser-fractioned custody), and the

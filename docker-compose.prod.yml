@@ -31,23 +31,28 @@ services:
       - APP_ENV=production
       - SECRET_KEY=${SECRET_KEY:?SECRET_KEY must be set for production}
       - FRONTEND_URL=${FRONTEND_URL:-http://localhost}
-      - CORS_ORIGINS=${CORS_ORIGINS:-}
+      - CORS_ORIGINS
       # Engines enabled in this deployment (CSV). Default claude-cli.
       - AGENTIC_ENGINES=${AGENTIC_ENGINES:-claude-cli}
-      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+      # This file wires no Docker daemon, so the per-conversation sandbox (on by default in
+      # the app) and the LLM broker that rides it are off here, fixed so a shell value cannot
+      # flip them. docker-compose.yml shows the dind wiring the sandbox needs.
+      - SANDBOX_ENABLED=false
+      - LLM_BROKER_ENABLED=false
+      - ANTHROPIC_API_KEY
       - ANTHROPIC_MODEL=${ANTHROPIC_MODEL:-}
-      - AWS_REGION=${AWS_REGION:-}
-      - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID:-}
-      - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY:-}
+      - AWS_REGION
+      - AWS_ACCESS_KEY_ID
+      - AWS_SECRET_ACCESS_KEY
       - BEDROCK_MODEL_ID=${BEDROCK_MODEL_ID:-}
-      - CLAUDE_CLI_PATH=${CLAUDE_CLI_PATH:-}
-      - CLAUDE_CLI_TIMEOUT=${CLAUDE_CLI_TIMEOUT:-}
+      - CLAUDE_CLI_PATH
+      - CLAUDE_CLI_TIMEOUT
       # OIDC
       - OIDC_ENABLED=${OIDC_ENABLED:-false}
-      - OIDC_ISSUER_URL=${OIDC_ISSUER_URL:-}
-      - OIDC_CLIENT_ID=${OIDC_CLIENT_ID:-}
-      - OIDC_CLIENT_SECRET=${OIDC_CLIENT_SECRET:-}
-      - OIDC_REDIRECT_URI=${OIDC_REDIRECT_URI:-}
+      - OIDC_ISSUER_URL
+      - OIDC_CLIENT_ID
+      - OIDC_CLIENT_SECRET
+      - OIDC_REDIRECT_URI
       - OIDC_SCOPES=${OIDC_SCOPES:-openid profile email}
       - OIDC_ROLES_CLAIM=${OIDC_ROLES_CLAIM:-roles}
       - OIDC_ADMIN_ROLE=${OIDC_ADMIN_ROLE:-admin}
@@ -60,7 +65,7 @@ services:
       # Kubectl
       - KUBECTL_TIMEOUT=${KUBECTL_TIMEOUT:-30}
     volumes:
-      - ${KUBECONFIG_DIR}:/etc/inkwest/kubeconfigs:ro
+      - ${KUBECONFIG_DIR:?KUBECONFIG_DIR must be set}:/etc/inkwest/kubeconfigs:ro
     depends_on:
       db:
         condition: service_healthy

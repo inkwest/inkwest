@@ -11,10 +11,10 @@ sandboxed engines stay in lock-step:
 - **inkwest-agent** (:func:`agent_bedrock_endpoint_url` + :func:`agent_broker_env`): boto3's
   ``endpoint_url`` rides the TurnSpec; the grant rides the spawn env.
 
-The broker base reuses ``mcp_proxy_base_url``'s host (squid-allowlisted, host-gateway
-``--add-host``) — no new egress rule, just a distinct ``/api/llm-proxy`` path prefix. When the
-broker is off or ``mcp_proxy_base_url`` is unset, every helper returns empty/None so the engine
-falls back to today's behavior (the real bearer in ``sandbox_env_file`` reaches Bedrock direct).
+The broker base is ``llm_broker_base_url``, else ``mcp_proxy_base_url`` (the URL, path
+included; squid-allowlisted, ``--add-host``-mapped), under the ``/api/llm-proxy`` path prefix.
+Broker off means the real bearer in ``sandbox_env_file`` reaches Bedrock direct. With the sandbox
+on, a missing host is refused at boot; the helpers returning empty/None is defence in depth.
 
 A fresh grant is minted per turn and the orchestrator BURNS it in its ``finally``
 (:func:`burn_env`), so the token is dead the moment the turn ends — bounding a leaked grant to
@@ -36,8 +36,8 @@ _TOKEN_ENV = "AWS_BEARER_TOKEN_BEDROCK"
 
 
 def broker_base_url() -> str | None:
-    """The broker's base URL (``<mcp_proxy_base_url-host>/api/llm-proxy``), or None when the
-    broker is disabled or its host isn't configured.
+    """The broker's base URL (``<llm_broker_base_url or mcp_proxy_base_url>/api/llm-proxy``), or
+    None when the broker is disabled or no base URL is configured.
 
     Both the CLI's ``ANTHROPIC_BEDROCK_BASE_URL`` and the agent's boto3 ``endpoint_url`` append
     ``/model/{id}/{op}`` to this, matching the broker route.
@@ -46,12 +46,13 @@ def broker_base_url() -> str | None:
     if not settings.llm_broker_enabled:
         return None
     # Prefer the dedicated broker host when set: broker traffic is pod-local and can skip the
-    # load balancer entirely, while mcp_proxy_base_url must stay externally resolvable for
-    # OAuth2 redirects. Unset ⇒ inherit that host, which is the previous behavior.
+    # load balancer entirely, while mcp_proxy_base_url may stay on an external host.
+    # Unset ⇒ inherit that host, which is the previous behavior.
     base = settings.llm_broker_base_url or settings.mcp_proxy_base_url
     if not base:
+        # validate_settings refuses this at boot with the sandbox on; kept as defence in depth.
         # Enabled but unreachable: the sandbox can't egress to a broker that has no host (the
-        # squid allowlist + --add-host both key off mcp_proxy_base_url). Fall back to direct
+        # squid allowlist + --add-host both key off the broker host). Fall back to direct
         # Bedrock rather than break model calls — but this RE-EXPOSES the real bearer in the
         # sandbox env-file (the exact posture the broker removes), so log at ERROR (alertable),
         # not WARNING: a misconfiguration here is a silent security regression, not a hiccup.

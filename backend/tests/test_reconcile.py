@@ -423,12 +423,12 @@ async def test_lifespan_survives_purge_failure(monkeypatch: Any) -> None:
 
 
 def _broker_lifespan_settings(
-    *, llm_broker_enabled: bool, push_enabled: bool = False
+    *, llm_broker_enabled: bool, push_enabled: bool = False, sandbox_enabled: bool = False
 ) -> SimpleNamespace:
     return SimpleNamespace(
         oidc_enabled=False,
         connectors_enabled=False,
-        sandbox_enabled=False,
+        sandbox_enabled=sandbox_enabled,
         llm_broker_enabled=llm_broker_enabled,
         metrics_enabled=False,
         push_enabled=push_enabled,
@@ -457,28 +457,110 @@ def _patch_lifespan_startup(monkeypatch: Any) -> None:
     monkeypatch.setattr(app_main, "shutdown_telemetry", MagicMock())
 
 
-async def test_lifespan_fails_fast_when_broker_enabled_multi_worker(monkeypatch: Any) -> None:
-    """The in-process grant store assumes single-worker; enabling the broker under
-    WEB_CONCURRENCY>1 must refuse to start rather than 401 every model call at runtime."""
-    monkeypatch.setattr(app_main, "logger", MagicMock())
-    monkeypatch.setattr(app_main, "settings", _broker_lifespan_settings(llm_broker_enabled=True))
-    monkeypatch.setenv("WEB_CONCURRENCY", "2")
-    _patch_lifespan_startup(monkeypatch)
+def _real_settings(**over: Any) -> Any:
+    """A real, otherwise valid Settings with metrics, sandbox and broker on."""
+    from app.core.config import Settings
 
-    with pytest.raises(RuntimeError, match="single worker"):
+    base: dict[str, Any] = {
+        "agentic_engines": "claude-cli",
+        "oidc_enabled": False,
+        "connectors_enabled": False,
+        "metrics_enabled": True,
+        "sandbox_enabled": True,
+        "llm_broker_enabled": True,
+        "sandbox_toolbox_image": "toolbox:test",
+        "sandbox_squid_image": "squid:test",
+        "sandbox_squid_conf": "./sandbox/squid.conf",
+        "sandbox_squid_confd": "./sandbox/conf.d",
+        "sandbox_squid_errors": "./sandbox/errors",
+        "sandbox_env_file": "",
+        "aws_bearer_token_bedrock": "tok",
+        "aws_region": "eu-west-1",
+        "mcp_proxy_base_url": "http://host.docker.internal:8000",
+    }
+    base.update(over)
+    return Settings(_env_file=None, **base)
+
+
+def _patch_real_validation(monkeypatch: Any, settings: Any) -> dict[str, Any]:
+    """Stub every lifespan side effect but run the real validate_settings on ``settings``."""
+    from app.core import config as config_mod
+    from app.services import engines
+
+    _patch_lifespan_startup(monkeypatch)
+    monkeypatch.setattr(app_main, "validate_settings", config_mod.validate_settings)
+    monkeypatch.setattr(app_main, "settings", settings)
+    monkeypatch.setattr(config_mod, "get_settings", lambda: settings)
+    monkeypatch.setattr(engines, "get_settings", lambda: settings)
+    monkeypatch.setattr(app_main, "logger", MagicMock())
+    effects = {
+        "start_metrics_server": MagicMock(),
+        "stop_metrics_server": MagicMock(),
+        "init_db": AsyncMock(),
+        "start_listener": AsyncMock(),
+        "reap_orphans": AsyncMock(),
+        "start_sandbox_reaper": MagicMock(),
+        "stop_sandbox_reaper": AsyncMock(),
+    }
+    for name, mock in effects.items():
+        monkeypatch.setattr(app_main, name, mock)
+    return effects
+
+
+async def test_lifespan_broker_multi_worker_fails_before_side_effects(monkeypatch: Any) -> None:
+    """007-AC7: WEB_CONCURRENCY>1 with broker+sandbox fails in validate_settings, before the
+    metrics server, DB init, pubsub listener and orphan reap run."""
+    effects = _patch_real_validation(monkeypatch, _real_settings())
+    monkeypatch.setenv("WEB_CONCURRENCY", "2")
+
+    with pytest.raises(ValueError, match="LLM_BROKER_ENABLED requires a single worker"):
+        async with app_main.lifespan(app_main.app):
+            pass
+
+    for name in ("start_metrics_server", "init_db", "start_listener", "reap_orphans"):
+        assert not effects[name].called, name
+
+
+@pytest.mark.parametrize(
+    "over",
+    [{"llm_broker_enabled": False}, {"sandbox_enabled": False}],
+    ids=["broker-off", "sandbox-off"],
+)
+async def test_lifespan_two_workers_boot_with_either_flag_off(
+    monkeypatch: Any, over: dict[str, bool]
+) -> None:
+    """007-AC7: with either flag off and an empty OAuth2 MCP catalog, two workers boot."""
+    effects = _patch_real_validation(monkeypatch, _real_settings(**over))
+    monkeypatch.setenv("WEB_CONCURRENCY", "2")
+
+    async with app_main.lifespan(app_main.app):
+        pass
+
+    effects["init_db"].assert_awaited_once()
+
+
+async def test_lifespan_two_workers_populated_oauth_catalog_still_refused(monkeypatch: Any) -> None:
+    """007-AC7: the OAuth2 MCP single-worker guard still trips on a populated catalog."""
+    _patch_real_validation(monkeypatch, _real_settings(llm_broker_enabled=False))
+    monkeypatch.setattr(app_main, "oauth_catalog_keys", lambda: ["notion"])
+    monkeypatch.setattr(app_main, "start_connector_cleanup", AsyncMock())
+    monkeypatch.setenv("WEB_CONCURRENCY", "2")
+
+    with pytest.raises(RuntimeError, match="OAuth2 MCP requires a single worker"):
         async with app_main.lifespan(app_main.app):
             pass
 
 
-async def test_lifespan_broker_enabled_single_worker_starts(monkeypatch: Any) -> None:
-    """Broker enabled with the default single worker boots cleanly (guard must not false-fire)."""
-    monkeypatch.setattr(app_main, "logger", MagicMock())
-    monkeypatch.setattr(app_main, "settings", _broker_lifespan_settings(llm_broker_enabled=True))
+async def test_lifespan_broker_single_worker_starts(monkeypatch: Any) -> None:
+    """007-AC7: one worker with both flags on boots; red if the `> 1` boundary moves down."""
+    effects = _patch_real_validation(monkeypatch, _real_settings())
     monkeypatch.setenv("WEB_CONCURRENCY", "1")
-    _patch_lifespan_startup(monkeypatch)
 
     async with app_main.lifespan(app_main.app):
         pass
+
+    effects["start_metrics_server"].assert_called_once()
+    effects["reap_orphans"].assert_awaited_once()
 
 
 async def test_lifespan_exit_cancels_in_flight_invite(monkeypatch: Any) -> None:

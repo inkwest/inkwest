@@ -28,6 +28,7 @@ def _settings(tmp_path):
         mcp_proxy_base_url="",
         llm_broker_base_url="",
         sandbox_env_file="",
+        llm_broker_enabled=True,
         sandbox_sessions_root=str(tmp_path),
         sandbox_creds_root="",
         sandbox_idle_ttl=1800,
@@ -313,6 +314,98 @@ async def test_provision_rolls_back_on_failure(tmp_path):
     assert sum(1 for a in calls if a[0] == "rm") >= 2
 
 
+_DOCKER_MARKER = "s3cr3t-marker-91ab"  # pragma: allowlist secret
+
+
+async def _provision_with_conv_stderr(tmp_path, stderr: str, *, env_file: bool):
+    """Provision with a real ``_docker`` whose conversation ``docker run`` exits 125 on
+    ``stderr``; return the raised error and the conv run's argv."""
+    settings = _settings(tmp_path)
+    if env_file:
+        path = tmp_path / "sandbox.env"
+        path.write_text("CLAUDE_CODE_USE_BEDROCK=1\n")
+        settings.sandbox_env_file = str(path)
+    conv_args: list[str] = []
+
+    class _Proc:
+        def __init__(self, args):
+            self.fail = args[0] == "run" and settings.sandbox_toolbox_image in args
+            if self.fail:
+                conv_args.extend(args)
+            self.returncode = 125 if self.fail else 0
+
+        async def communicate(self):
+            return b"", (stderr.encode() if self.fail else b"")
+
+    async def fake_exec(_docker, *args, **_kwargs):
+        return _Proc(args)
+
+    with (
+        patch.object(sandbox, "get_settings", return_value=settings),
+        patch.object(sandbox.asyncio, "create_subprocess_exec", fake_exec),
+        patch.object(sandbox, "_wait_healthy", AsyncMock()),
+    ):
+        with pytest.raises(RuntimeError) as info:
+            await sandbox.provision("sid")
+    return info.value, conv_args
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        f"docker: poorly formatted environment: variable 'BAD KEY={_DOCKER_MARKER}' is bad",
+        f"docker: Poorly Formatted Environment: {_DOCKER_MARKER}",
+        f"docker: invalid env file (/run/sandbox.env): {_DOCKER_MARKER}",
+        f"flag --env-file: {_DOCKER_MARKER}",
+    ],
+)
+async def test_provision_withholds_env_file_docker_error(tmp_path, stderr):
+    """007-AC6: Docker quotes env-file records in its error; provisioning keeps the return code
+    but copies none of that stderr into the raised error or its traceback."""
+    import traceback
+
+    exc, _ = await _provision_with_conv_stderr(tmp_path, stderr, env_file=True)
+    formatted = "".join(traceback.format_exception(exc))
+    assert "rc=125" in str(exc) and "SANDBOX_ENV_FILE" in str(exc)
+    assert _DOCKER_MARKER not in formatted
+    assert "During handling" not in formatted
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stderr", "env_file"),
+    [
+        ("Unable to find image 'toolbox:latest' locally: No such image", True),
+        ("docker: Error response from daemon: Conflict. The container name is in use.", True),
+        ("docker: poorly formatted environment: variable 'X Y' contains whitespaces.", False),
+    ],
+)
+async def test_provision_keeps_unrelated_docker_error(tmp_path, stderr, env_file):
+    """007-AC6: a docker error that is not about the env file (or with no env file set) is
+    raised unchanged."""
+    exc, conv_args = await _provision_with_conv_stderr(tmp_path, stderr, env_file=env_file)
+    assert str(exc) == f"docker {' '.join(conv_args)} failed (rc=125): {stderr}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("record", ["AWS_BEARER_TOKEN_BEDROCK=x", "ANTHROPIC_API_KEY"])
+async def test_provision_revalidates_env_file_before_any_docker_call(tmp_path, record):
+    """007-AC6: the boot validator runs again before each container, before Docker is called."""
+    env_file = tmp_path / "sandbox.env"
+    env_file.write_text(record + "\n")
+    settings = _settings(tmp_path)
+    settings.sandbox_env_file = str(env_file)
+    docker = AsyncMock(return_value=(0, "", ""))
+    with (
+        patch.object(sandbox, "get_settings", return_value=settings),
+        patch.object(sandbox, "_docker", docker),
+    ):
+        with pytest.raises(ValueError, match=record.partition("=")[0]):
+            await sandbox.provision("sid")
+    docker.assert_not_awaited()
+
+
 @pytest.mark.asyncio
 async def test_provision_binds_shared_creds_volume(tmp_path):
     """With a creds volume configured, the conversation container bind-mounts this
@@ -429,7 +522,7 @@ async def test_provision_skips_add_host_for_service_dns_mcp_proxy(tmp_path):
 @pytest.mark.asyncio
 async def test_provision_maps_broker_sentinel_when_split_from_mcp_proxy(tmp_path):
     """the broker can point in-pod while the MCP proxy stays on its externally
-    resolvable host (it doubles as the OAuth2 redirect). Only the sentinel gets mapped."""
+    resolvable host. Only the sentinel gets mapped."""
     settings = _settings(tmp_path)
     settings.mcp_proxy_base_url = "https://inkwest.example.private"
     settings.llm_broker_base_url = "http://inkwest-backend.internal:8000"

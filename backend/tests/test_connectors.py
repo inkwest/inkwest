@@ -636,6 +636,9 @@ def test_validate_settings_rejects_invalid_role_filter():
         mock_get.return_value = MagicMock(
             app_env="development",
             aws_sso_role_filter="([",  # unbalanced → re.error
+            sandbox_enabled=False,
+            llm_broker_base_url="",
+            mcp_proxy_base_url="",
         )
         with pytest.raises(ValueError, match="AWS_SSO_ROLE_FILTER is not a valid regex"):
             validate_settings()

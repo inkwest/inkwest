@@ -117,6 +117,40 @@ class TestDispatcherSetsTurnContext:
         }
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("agent", ["inkwest-agent", "opencode"])
+async def test_claude_turn_on_agent_engine_falls_back_to_cli_without_sandbox(agent):
+    """007-AC2 pin: with the sandbox off, a Claude turn resolved to an agent engine runs on
+    the unsandboxed orchestrate_chat_cli, which is why boot refuses sandbox-off with no
+    claude-cli enabled."""
+    from app.services import ai_client, engines
+
+    seen = {}
+
+    async def fake_cli(db, session_id, **kwargs):
+        seen["engine"] = kwargs.get("engine")
+        return
+        yield
+
+    mock_settings = MagicMock()
+    mock_settings.sandbox_enabled = False
+    with (
+        patch.object(ai_client, "get_settings", return_value=mock_settings),
+        patch.object(
+            ai_client, "resolve_session_model", AsyncMock(return_value="anthropic.claude-x")
+        ),
+        patch.object(ai_client, "resolve_session_engine", AsyncMock(return_value=agent)),
+        patch.object(engines, "engine_for_turn", return_value=agent),
+        patch.object(engines, "inkwest_agent_enabled", return_value=True),
+        patch.object(engines, "opencode_enabled", return_value=True),
+        patch("app.services.model_registry.get_entry", return_value=None),
+        patch("app.services.orchestrator_cli.orchestrate_chat_cli", fake_cli),
+    ):
+        async for _ in ai_client.get_orchestrator()(db=AsyncMock(), session_id="s"):
+            pass
+    assert seen == {"engine": "claude-cli"}
+
+
 class TestResolveSessionModelChoice:
     """Turn-time enforcement of the admin-enabled subset."""
 
