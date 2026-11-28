@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { Plus, Edit2, Trash2, FileText, GitFork } from 'lucide-react';
 import {
   Badge,
@@ -45,6 +45,9 @@ export interface SkillsManagerProps {
   emptyHint?: string;
 }
 
+// Client-side guard only (a huge or binary pick freezes the tab); the server enforces the real quota.
+const MAX_FILE_BYTES = 1024 * 1024;
+
 const PLACEHOLDER =
   '---\nname: my-skill\ndescription: When to use it (also drives auto-invoke)\narguments: [arg1, arg2]\n---\nInstructions… use $ARGUMENTS (or $1, $2) for the typed arguments.';
 
@@ -66,6 +69,9 @@ export function SkillsManager({
   const [editing, setEditing] = useState<ManagedSkill | null>(null);
   const [content, setContent] = useState('');
   const [busy, setBusy] = useState(false);
+  const [fileError, setFileError] = useState<string | null>(null);
+  // Bumped on every open and every pick so a read that settles late never lands in the wrong editor.
+  const readSeq = useRef(0);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -79,6 +85,8 @@ export function SkillsManager({
   }, [skills, query]);
 
   const openModal = (skill?: ManagedSkill) => {
+    readSeq.current += 1;
+    setFileError(null);
     setEditing(skill ?? null);
     setContent(skill?.content ?? '');
     setIsModalOpen(true);
@@ -101,6 +109,25 @@ export function SkillsManager({
       // surfaced via the `error` prop
     } finally {
       setBusy(false);
+    }
+  };
+
+  const loadFile = async (input: HTMLInputElement) => {
+    const f = input.files?.[0];
+    // Reset so re-picking the same file after an edit fires onChange again.
+    input.value = '';
+    if (!f) return;
+    const seq = ++readSeq.current;
+    setFileError(null);
+    if (f.size > MAX_FILE_BYTES) {
+      setFileError(`File too large (max ${MAX_FILE_BYTES / 1024 / 1024} MiB)`);
+      return;
+    }
+    try {
+      const text = await f.text();
+      if (seq === readSeq.current) setContent(text);
+    } catch {
+      if (seq === readSeq.current) setFileError('Could not read file');
     }
   };
 
@@ -231,9 +258,26 @@ export function SkillsManager({
             </div>
           )}
           <div className="w-full">
-            <label htmlFor="skill-content" className="block text-sm font-medium text-gray-300 mb-1">
-              SKILL.md
-            </label>
+            <div className="flex items-center justify-between mb-1">
+              <label htmlFor="skill-content" className="block text-sm font-medium text-gray-300">
+                SKILL.md
+              </label>
+              <label className="text-xs px-2 py-1 rounded bg-gray-700 hover:bg-gray-600 text-gray-200 cursor-pointer focus-within:ring-2 focus-within:ring-blue-500">
+                Load .md file
+                <input
+                  type="file"
+                  accept=".md,text/markdown,text/plain"
+                  aria-label="Load SKILL.md file"
+                  className="sr-only"
+                  onChange={(e) => void loadFile(e.currentTarget)}
+                />
+              </label>
+            </div>
+            {fileError && (
+              <p role="alert" className="mb-1 text-sm text-red-400">
+                {fileError}
+              </p>
+            )}
             <textarea
               id="skill-content"
               value={content}
