@@ -33,6 +33,7 @@ import contextlib
 import errno
 import itertools
 import os
+import re
 import shutil
 import socket
 import uuid
@@ -42,7 +43,7 @@ from dataclasses import dataclass
 from urllib.parse import urlparse
 
 from app.core import metrics
-from app.core.config import get_settings
+from app.core.config import get_settings, validate_sandbox_env_file
 from app.core.logging import get_logger
 from app.services import app_settings
 
@@ -61,6 +62,8 @@ _REAP_INTERVAL_SECONDS = 60
 #   inkwest-backend.internal — kube; the broker points here so model traffic stays pod-local
 #                              instead of hairpinning through the shared load balancer.
 _SELF_HOST_SENTINELS = frozenset({"host.docker.internal", "inkwest-backend.internal"})
+
+_ENV_FILE_ERROR = re.compile(r"--env-file|env file|poorly formatted environment", re.IGNORECASE)
 
 
 @dataclass
@@ -449,8 +452,12 @@ async def _docker(*args: str, timeout: float = 30.0, check: bool = True) -> tupl
     err = raw_err.decode(errors="replace").strip()
     rc = proc.returncode or 0
     if check and rc != 0:
-        raise RuntimeError(f"docker {' '.join(args)} failed (rc={rc}): {err or out}")
+        raise _docker_error(args, rc, out, err)
     return rc, out, err
+
+
+def _docker_error(args: Iterable[str], rc: int, out: str, err: str) -> RuntimeError:
+    return RuntimeError(f"docker {' '.join(args)} failed (rc={rc}): {err or out}")
 
 
 async def _inspect(name: str, fmt: str) -> str | None:
@@ -508,6 +515,8 @@ async def provision(session_id: str, user_id: str | None = None) -> Sandbox:
     soft teardown). ``user_id`` attributes the pair to its owner (per-user cap + label).
     """
     settings = get_settings()
+    # Re-checked per container: the file can change after boot, and Docker reads it by path.
+    validate_sandbox_env_file(settings.sandbox_env_file, broker_on=settings.llm_broker_enabled)
     await _check_toolbox_image(settings.sandbox_toolbox_image)
     sandbox_home = settings.sandbox_home.rstrip("/")
     names = _names(session_id)
@@ -694,7 +703,17 @@ async def provision(session_id: str, user_id: str | None = None) -> Sandbox:
         if settings.sandbox_env_file:
             conv_run += ["--env-file", settings.sandbox_env_file]
         conv_run += [settings.sandbox_toolbox_image, "sleep", "infinity"]
-        await _docker(*conv_run, timeout=settings.sandbox_provision_timeout)
+        rc, out, err = await _docker(
+            *conv_run, timeout=settings.sandbox_provision_timeout, check=False
+        )
+        if rc != 0:
+            # Docker quotes env-file records (values included) in its error: keep them out.
+            if settings.sandbox_env_file and _ENV_FILE_ERROR.search(err or out):
+                raise RuntimeError(
+                    f"docker run {names.conv} failed (rc={rc}); stderr withheld as it quotes "
+                    "SANDBOX_ENV_FILE"
+                )
+            raise _docker_error(conv_run, rc, out, err)
     except Exception:
         await _remove_pair(names)
         raise

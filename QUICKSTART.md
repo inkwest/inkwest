@@ -140,7 +140,7 @@ For local development without Docker:
 cd backend
 uv venv && uv pip install -e ".[dev]"
 python db_migrate.py
-uvicorn app.main:app --reload
+SANDBOX_ENABLED=false uvicorn app.main:app --reload
 
 # Frontend (separate terminal)
 cd frontend
@@ -152,6 +152,21 @@ npm run dev
 
 Production uses a **single combined image** (root `Dockerfile`): FastAPI serves the
 built SPA, the API, and WebSockets on one port. Built by CI; locally:
+
+Prerequisites, exported in the shell (the backend refuses to boot without them). In a root
+`.env` instead, write the values: `SECRET_KEY=<output of openssl rand -hex 32>`, since a
+`.env` file does not run `$(...)`.
+
+```bash
+export SECRET_KEY=$(openssl rand -hex 32)
+export OIDC_ENABLED=true   # plus the OIDC_* provider settings
+export POSTGRES_USER=inkwest
+export POSTGRES_PASSWORD=change-me
+export KUBECONFIG_DIR=./kubeconfigs
+```
+
+`OIDC_ENABLED=true` needs a provider: [OIDC setup](./docs/AUTHENTICATION.md#oidc-enabling-sso).
+The sandbox and the LLM broker are off in `docker-compose.prod.yml` (no Docker daemon wired).
 
 ```bash
 docker compose -f docker-compose.prod.yml up -d   # app on http://localhost:80

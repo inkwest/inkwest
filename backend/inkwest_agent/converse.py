@@ -154,7 +154,8 @@ def make_bedrock_client(
     ``endpoint_url`` (LLM auth broker): when set, point boto3 at the broker instead of
     real Bedrock. boto3 then builds ``{endpoint_url}/model/{id}/converse[-stream]`` and,
     because ``AWS_BEARER_TOKEN_BEDROCK`` is set, signs with ``Authorization: Bearer …``
-    (no SigV4) — so the broker is a pure header swap. None = direct Bedrock (today's path).
+    (no SigV4) — so the broker is a pure header swap. None = direct Bedrock (broker off, or
+    unwired: then no key in the sandbox).
 
     Egress is proxy-only: botocore honors the container's ``HTTPS_PROXY`` (set at
     sandbox provision) and the ``--internal`` network leaves no other route, so this

@@ -36,7 +36,7 @@ def test_base_url_none_when_disabled() -> None:
 
 def test_base_url_none_when_host_unset() -> None:
     with _patch(_settings(enabled=True, base="")):
-        assert llm_broker.broker_base_url() is None  # warns + falls back to direct Bedrock
+        assert llm_broker.broker_base_url() is None  # logs ERROR; no grant, model calls fail
 
 
 def test_base_url_appends_proxy_path() -> None:
@@ -51,7 +51,7 @@ def test_base_url_strips_trailing_slash() -> None:
 
 def test_base_url_prefers_dedicated_broker_host() -> None:
     """Broker traffic is pod-local and skips the load balancer, while
-    mcp_proxy_base_url stays externally resolvable for OAuth2 redirects."""
+    mcp_proxy_base_url stays on its external host."""
     settings = _settings(
         enabled=True,
         base="https://inkwest.example.private",

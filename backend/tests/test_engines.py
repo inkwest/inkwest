@@ -268,6 +268,10 @@ def _validate_settings_stub(**overrides):
         sandbox_enabled=True,
         sandbox_toolbox_image="toolbox:test",
         sandbox_squid_image="squid:test",
+        sandbox_squid_conf="./sandbox/squid.conf",
+        sandbox_squid_confd="./sandbox/conf.d",
+        sandbox_squid_errors="./sandbox/errors",
+        sandbox_env_file="",
         mcp_proxy_base_url="https://inkwest.test",
         llm_broker_base_url="",
         aws_bearer_token_bedrock=None,
@@ -342,7 +346,9 @@ def test_validate_settings_requires_toolbox_image_when_sandbox_on():
         patch.object(config_mod, "get_settings", return_value=stub),
         patch.object(engines, "get_settings", return_value=_engine_settings("claude-cli")),
     ):
-        match = "^SANDBOX_TOOLBOX_IMAGE required.*SANDBOX_ENABLED=false"
+        match = (
+            "^SANDBOX_TOOLBOX_IMAGE required.*SANDBOX_ENABLED=false with AGENTIC_ENGINES=claude-cli"
+        )
         with pytest.raises(ValueError, match=match):
             config_mod.validate_settings()
 
@@ -368,13 +374,13 @@ def test_validate_settings_names_both_missing_images():
         patch.object(engines, "get_settings", return_value=_engine_settings("claude-cli")),
     ):
         with pytest.raises(
-            ValueError, match="^SANDBOX_TOOLBOX_IMAGE and SANDBOX_SQUID_IMAGE required"
+            ValueError, match="^SANDBOX_TOOLBOX_IMAGE, SANDBOX_SQUID_IMAGE required"
         ):
             config_mod.validate_settings()
 
 
 def test_validate_settings_requires_broker_host_when_broker_on():
-    # No host = broker_base_url() falls back to the real bearer in the sandbox every turn.
+    # No host = no grant and no model key in the sandbox: every model call would fail.
     from app.core import config as config_mod
 
     stub = _validate_settings_stub(

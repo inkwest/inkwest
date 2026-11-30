@@ -12,7 +12,7 @@ uv venv && uv pip install -e ".[dev]"
 python db_migrate.py
 
 # Start the server
-uvicorn app.main:app --reload
+SANDBOX_ENABLED=false uvicorn app.main:app --reload
 ```
 
 ## Testing

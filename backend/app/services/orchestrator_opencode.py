@@ -485,7 +485,7 @@ async def orchestrate_chat_opencode(
         # injected via docker exec -e so it overrides the env-file value for opencode's process.
         # With the broker on, sandbox.env drops the real key (see sandbox.env.example / docs), so
         # the only Bedrock token in the sandbox is this ephemeral grant — burned at turn end
-        # (finally). Off ⇒ empty/None ⇒ opencode uses the sandbox.env key direct (today's behavior).
+        # (finally). Off ⇒ empty/None ⇒ opencode uses the sandbox.env key direct (pre-broker path).
         # One turn_id for every usage row this turn produces (broker grant + engine fallback).
         broker_env = llm_broker.agent_broker_env(
             user_id, session_uuid, engine=engines.OPENCODE, turn_id=turn_id

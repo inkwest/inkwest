@@ -33,5 +33,5 @@ tool is ever exposed more broadly. The auth/egress/input hardening below is alwa
 
 ## Known residual / follow-ups
 
-- Rate limiter and budget/grant stores are **in-process** — single-replica only (`WEB_CONCURRENCY>1` fail-fasts). Multi-node needs a shared store + ingress/WAF limits.
+- Rate limiter and budget/grant stores are **in-process** — single-replica only (boot fails on `WEB_CONCURRENCY>1` with broker+sandbox on, or an OAuth2 MCP catalog; the rate limiter itself has no guard). Multi-node needs a shared store + ingress/WAF limits.
 - A retried non-idempotent request (behind the frontend's retry logic) can rarely double-apply — durable fix is server-side idempotency keys on the AWS mint/grant routes.

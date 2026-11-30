@@ -1,8 +1,10 @@
 # Inkwest — Message flow (user → Claude)
 
-Diagrams of a message's path in **`claude-cli`** mode (current config), plus
-the API-provider variant and the default sandbox flow. The secret never crosses the frontend or
-the prompt: it is injected into the `claude` process environment on the backend side.
+Diagrams of a message's path in **`claude-cli`** mode: §1/§2 show the `SANDBOX_ENABLED=false`
+path (`claude` as a backend subprocess), plus the default sandbox flow (§4).
+The secret never crosses the frontend or the prompt: the GitLab token goes through the env
+(`docker exec -e` into the toolbox by default); the AWS/kube creds are RAM-backed files, mounted
+read-only, with the env carrying only their paths.
 
 ## 1. Component view (flowchart)
 
@@ -140,6 +142,6 @@ flowchart TD
 - **History**: in `claude-cli`, held by Claude Code via `--resume <cli_session_id>`
   (Inkwest stores the ID in DB).
 - **Conversation isolation**: distinct cwd `/tmp/inkwest-sessions/<sid>` per session.
-- **Filesystem/network isolation**: by default (`SANDBOX_ENABLED=true`) each
-  conversation is isolated in its toolbox+squid pair (§4); with `SANDBOX_ENABLED=false`
-  `claude` runs in the backend container (filesystem access, unrestricted egress).
+- **Filesystem/network isolation**: by default each conversation is isolated in
+  its toolbox+squid pair (§4); with `SANDBOX_ENABLED=false`, `claude` runs in the
+  backend container (filesystem access, unrestricted egress).

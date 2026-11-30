@@ -6,8 +6,8 @@ itself.
 
 ## TL;DR
 
-The sandboxed engines (Claude CLI, inkwest-agent, opencode) reach Bedrock only through squid. Today the
-**real** `AWS_BEARER_TOKEN_BEDROCK` is mounted into the sandbox via `sandbox_env_file`, so a
+The sandboxed engines (Claude CLI, inkwest-agent, opencode) reach Bedrock only through squid. Without the
+broker, the **real** `AWS_BEARER_TOKEN_BEDROCK` is set in the sandbox container's base env via `sandbox_env_file` (`--env-file`, readable at `/proc/1/environ`), so a
 compromised sandbox holds a valid Bedrock credential. The broker removes that: the sandbox
 carries only a short-lived, opaque **per-turn grant**; a backend reverse-proxy verifies it,
 swaps in the real bearer, and forwards to Bedrock. The real credential lives only in the
@@ -46,38 +46,39 @@ direct-Anthropic-key shape can be added later without touching the route body.
 
 0. **Precondition — single worker / single replica.** The grant store is in-process, so with
    `LLM_BROKER_ENABLED=true` and `SANDBOX_ENABLED=true` the backend **refuses to start**
-   (`RuntimeError` at lifespan) when `WEB_CONCURRENCY>1`. It cannot detect `uvicorn/gunicorn --workers N` set without that env var,
+   (`validate_settings`, before any startup side effect) when `WEB_CONCURRENCY>1`. It cannot detect `uvicorn/gunicorn --workers N` set without that env var,
    nor cross-host replicas — those must be single-replica or sticky-routed by deployment. Reconcile
    topology to single-worker **before** enabling the sandbox (the broker rides it), or the boot fails fast.
-1. **Backend process env**: `LLM_BROKER_ENABLED=true`, `AWS_BEARER_TOKEN_BEDROCK=<real key>`,
+1. **Strip the sandbox cred first**: remove `AWS_BEARER_TOKEN_BEDROCK` (and any other model
+   credential) from `sandbox_env_file`, assigned or bare-named; boot refuses a model credential
+   in `sandbox_env_file` while the broker is on. `CLAUDE_CODE_USE_BEDROCK` /
+   `ANTHROPIC_BEDROCK_BASE_URL` there are harmless (the orchestrator injects them per turn via
+   `docker exec -e`, which overrides the env-file), but point them at nothing real or drop them
+   for clarity.
+2. **Backend process env**: `LLM_BROKER_ENABLED=true`, `AWS_BEARER_TOKEN_BEDROCK=<real key>`,
    `AWS_REGION=<region>`. The bearer lives **only here** now — and the model-catalog discovery
    (`model_catalog`) reads it from the **backend settings** too (never `sandbox.env`), so
-   stripping the sandbox cred in step 3 doesn't break catalog refresh. Enable at least one model
+   stripping the sandbox cred in step 1 doesn't break catalog refresh. Enable at least one model
    in admin settings: the broker is **fail-closed**, so with no enabled models the CLI turn is
    refused with a clear error (the agent path 403s — see Restriction).
-2. **A broker host must be set** — the broker base URL is `<host>/api/llm-proxy`, where the
+3. **A broker host must be set** — the broker base URL is `<host>/api/llm-proxy`, where the
    host is `LLM_BROKER_BASE_URL` when set, else the `MCP_PROXY_BASE_URL` host (one host for
-   both, the historical default). Splitting them keeps model traffic pod-local — the MCP
-   host must stay externally resolvable (OAuth2 redirects) and hairpins through the shared
-   load balancer, whose 60s idle timeout severs a response the model is still preparing.
-   Either way the host must be squid-allowlisted; a sentinel host (see
-   `sandbox._SELF_HOST_SENTINELS`) is additionally mapped to the backend's own address via
-   `--add-host`. If neither is set the backend **refuses to boot** (`validate_settings`), since
-   the only fallback is the real bearer in the sandbox.
-3. **Migration — strip the sandbox cred**: remove `AWS_BEARER_TOKEN_BEDROCK` from
-   `sandbox_env_file`. `CLAUDE_CODE_USE_BEDROCK` / `ANTHROPIC_BEDROCK_BASE_URL` there are
-   harmless (the orchestrator injects them per turn via `docker exec -e`, which overrides the
-   env-file), but point them at nothing real or drop them for clarity. **Until this step is
-   done the real key is still readable inside the container** (`/proc/1/environ` of the idle
-   container) — the flag only re-routes the running engine process; the env-file is the
-   container's base env.
+   both, the previous default). Splitting them keeps model traffic pod-local while the MCP
+   host stays external; broker traffic sent there would hairpin through the shared load
+   balancer, whose 60s idle timeout severs a response the model is still preparing. Either way
+   squid must let the host through (see Squid below). Prefer a plain-HTTP host: an `https`
+   backend host must sit in `allowed_domains`, which opens every backend route through it
+   (squid cannot path-filter CONNECT). A sentinel host (see `sandbox._SELF_HOST_SENTINELS`)
+   is additionally mapped to the backend's own address via `--add-host`. If neither is set the
+   backend **refuses to boot** (`validate_settings`): no grant would reach the sandbox and
+   the env file is refused if it carries a model key, so every model call would fail.
 
 > **inkwest-agent engine — rebuild the agent image first.** The agent only routes through the
 > broker if its baked-in `inkwest_agent` honours `bedrock_endpoint_url` (added in
 > `PROTOCOL_VERSION = 5`). A toolbox image built before that ignores/rejects the field and would
 > call Bedrock directly with the now-stripped key — broken model calls. Rebuild + redeploy the
 > agent toolbox image (protocol ≥ v5 — v5 is the minimum, current images ship newer) **before**
-> step 3 when the `inkwest-agent` engine is in use.
+> step 1 when the `inkwest-agent` engine is in use.
 > This leg also requires the `inkwest-agent` engine enabled via `AGENTIC_ENGINES` (the CLI leg
 > does not). Broker-OFF turns are unaffected: the orchestrator omits the unset field from the
 > turn-spec, so an older agent still parses it.
@@ -92,16 +93,40 @@ direct-Anthropic-key shape can be added later without touching the route body.
 
 ## Rollback (fully reversible)
 
-Set `LLM_BROKER_ENABLED=false` **and** restore `AWS_BEARER_TOKEN_BEDROCK` in `sandbox_env_file`.
-The engines revert to mounting the real bearer into the sandbox (today's behavior). No schema,
-no data migration.
+Set `LLM_BROKER_ENABLED=false` **and** restore `AWS_BEARER_TOKEN_BEDROCK` and
+`CLAUDE_CODE_USE_BEDROCK=1` in `sandbox_env_file` (the commented lines in
+`backend/sandbox.env.example`). The engines stop injecting the per-turn grant and
+`CLAUDE_CODE_USE_BEDROCK`, so the sandbox container's base env carries both from
+`sandbox_env_file` again. No schema, no data migration.
 
-## Squid — nothing to change
+## Squid
 
-The broker shares the `MCP_PROXY_BASE_URL` host (a distinct `/api/llm-proxy` path prefix), so
-it reuses the existing allowlist entry + `--add-host` that `app/services/sandbox.py` already
-writes for the MCP proxy. `.amazonaws.com` stays open at the network level — but with no valid
-Bedrock credential inside the sandbox it is no longer a credentialed Bedrock egress path.
+The sandbox reaches the backend only at `/api/mcp-proxy/` and `/api/llm-proxy/`, over plain
+HTTP; squid denies every other request to a backend host (`ERR_BACKEND_PATH`).
+
+- The sentinel hosts (`host.docker.internal`, `inkwest-backend.internal`) on port 8000 are
+  seeded in `sandbox/squid.conf`: no fragment needed.
+- Another plain-HTTP backend host or port: a fragment in `sandbox/conf.d/` (mounted at
+  `/conf.d/*.conf`), `acl` lines only, never `http_access`:
+  ```
+  acl backend_hosts dstdomain <host>
+  acl backend_ports port <port>
+  ```
+  Hosts and ports are independent: each backend host also gets 8000, the sentinels get the
+  fragment port, always at the two prefixes only.
+- An `https` MCP host is reached by CONNECT (no path visible), so it stays in
+  `allowed_domains`. Never put a plain-HTTP backend host in `allowed_domains`: that opens
+  every route. An `https` backend host has no other option and gets the same exposure; use a
+  plain-HTTP host with `backend_hosts` instead.
+- **Migrating a legacy fragment** (backend in `allowed_domains`, `Safe_ports` widened): replace
+  `acl allowed_domains dstdomain <host>` with `acl backend_hosts dstdomain <host>` and
+  `acl Safe_ports port <port>` with `acl backend_ports port <port>`, then recreate the proxies.
+  Until then a backend on a port other than 80/443 fails closed (`ERR_EGRESS_PORT`); one on
+  80/443 stays fully open and must be migrated too.
+
+`.amazonaws.com` Bedrock hosts stay open at the network level, but with no Bedrock credential
+in the sandbox they are no longer a credentialed egress path. Details:
+`sandbox/conf.d/README.md`.
 
 ## Security model
 
@@ -123,7 +148,7 @@ Bedrock credential inside the sandbox it is no longer a credentialed Bedrock egr
   model allowlist, or a forgeable-proof session binding) is deferred.
 - **Single-replica — ENFORCED.** The grant store is in-process; a sandbox's broker call must
   reach the **same** backend process that minted its grant. The backend fail-fasts at startup
-  when `LLM_BROKER_ENABLED=true`, `SANDBOX_ENABLED=true` and `WEB_CONCURRENCY>1` (`app/main.py`); `--workers N` without
+  when `LLM_BROKER_ENABLED=true`, `SANDBOX_ENABLED=true` and `WEB_CONCURRENCY>1` (`validate_settings`, before any startup side effect); `--workers N` without
   that env var, and cross-host replicas, are undetectable from app code and need single-replica
   deployment or sticky routing.
 - **TTL backstop + store cap + call cap + stream cap.** A 2 h TTL cleans up a grant orphaned

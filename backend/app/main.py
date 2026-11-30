@@ -79,8 +79,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         build_timestamp=settings.build_timestamp,
     )
     # Fail fast on an unsafe/incomplete configuration (prod SECRET_KEY, OIDC, engines,
-    # connectors, role-filter regex) so a misconfigured deploy crash-loops instead of
-    # booting green — e.g. with the default secret or dev auto-login admin exposed.
+    # sandbox/broker settings and worker count, connectors, role-filter regex) so a
+    # misconfigured deploy crash-loops instead of booting green — e.g. with the default
+    # secret or dev auto-login admin exposed.
     validate_settings()
     # Start the metrics exporter first so the process is scrapeable even while the slow
     # startup steps below run. Best-effort: a bind clash (e.g. a second uvicorn worker
@@ -169,21 +170,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
                 "affinity, or disable MCP_CATALOG_OAUTH2."
             )
         logger.info("mcp_oauth_catalog_loaded", keys=len(oauth_keys))
-    # The LLM auth broker's per-turn grant store lives in THIS process's RAM (see
-    # app.services.llm_proxy_token). A second worker/replica would receive a sandbox's broker
-    # call having never minted that grant and 401 every model call — intermittent auth failures
-    # that look like a bug at 3 AM. Fail fast on the one multi-process case we can detect here
-    # (uvicorn/gunicorn workers); cross-host replicas can't be seen from app code and need
-    # single-replica deployment or sticky routing (documented in docs/llm-auth-broker.md).
-    # Gated on the sandbox too: without it no grant is ever minted, so workers are harmless.
+    # The LLM broker's single-worker guard runs in validate_settings, before any side effect.
     if settings.llm_broker_enabled and settings.sandbox_enabled:
-        workers = int(os.environ.get("WEB_CONCURRENCY", "1") or "1")
-        if workers > 1:
-            raise RuntimeError(
-                f"LLM_BROKER_ENABLED requires a single worker (WEB_CONCURRENCY={workers}); the "
-                "per-turn grant store lives in process RAM. Run single-worker with single-replica "
-                "deployment (or sticky routing), or disable LLM_BROKER_ENABLED."
-            )
         logger.info("llm_broker_enabled", note="single-replica in-process grant store")
     web_push.open_http_session(create_client=settings.push_enabled)
     yield

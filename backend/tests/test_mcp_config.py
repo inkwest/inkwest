@@ -205,7 +205,7 @@ def test_build_session_static_servers_verbatim_when_base_unset(monkeypatch):
     out = mcp_config.build_session_static_servers(
         ["cx"], base="", user_id=_USER, session_id=_SID, existing={}
     )
-    assert out == {"cx": _HTTP_DEF}  # broker unwired -> today's behavior (cred in container)
+    assert out == {"cx": _HTTP_DEF}  # broker unwired -> verbatim (cred in container)
 
 
 def test_build_session_static_servers_verbatim_when_no_user(monkeypatch):

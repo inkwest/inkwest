@@ -77,8 +77,9 @@ arguments: [mr_url, --publish]
 ## 4. Frontend
 
 ### 4.1 Admin — `pages/admin/SkillsPage.tsx`
-- Form = **a single "SKILL.md" textarea** (modal `size="xl"`, `rows=22`). `name`/`description`/
-  `arguments` come from the frontmatter (parsed server-side); `adminApi` Create/Update = `{ content }`. The `detail`
+- Form = **a single "SKILL.md" textarea** (modal `size="xl"`, `rows=20`), prefillable via
+  **"Load .md file"** (the file is read locally, ≤ 1 MiB, nothing is sent before Create/Update).
+  `name`/`description`/`arguments` come from the frontmatter (parsed server-side); `adminApi` Create/Update = `{ content }`. The `detail`
   of a 422 (invalid frontmatter) is surfaced to the form (`services/api.ts`).
 
 ### 4.2 Chat — `ChatInput.tsx` + `SkillAutocomplete.tsx`

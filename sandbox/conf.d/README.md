@@ -20,10 +20,42 @@ without editing the checked-in `squid.conf`.
 - **Fragments must contain ONLY `acl` definitions — never `http_access`.** Because the
   include precedes the access rules, an `http_access allow …` here would be evaluated
   first and could silently bypass the S3-exfil deny and the default-deny. These files are
-  git-ignored (unreviewed), so keep them to widening `allowed_domains` only.
+  git-ignored (unreviewed), so keep them to widening ACLs (`allowed_domains`, `backend_*`).
 - **Everything here is git-ignored except `00-defaults.conf`, this README, and `.gitignore`.**
   The mechanism is committed; your fragments stay local.
 - `00-defaults.conf` must stay — squid **FATALs** if the include glob matches zero files.
+
+## Inkwest backend on another host or port
+
+`squid.conf` already lets the sandbox reach the backend at `host.docker.internal` and
+`inkwest-backend.internal` on port 8000, and only under `/api/mcp-proxy/` and
+`/api/llm-proxy/`. Any other request to a backend host is denied. For a plain-HTTP
+`MCP_PROXY_BASE_URL` / `LLM_BROKER_BASE_URL` on another host or port, add ACLs only:
+
+```
+# 10-backend.conf
+acl backend_hosts dstdomain backend.example.internal
+acl backend_ports port 9000
+```
+
+- Plain-HTTP backend hosts only: squid sees no path inside a CONNECT tunnel. An `https`
+  MCP host stays in `allowed_domains`.
+- Hosts and ports are independent ACLs: every backend host also gets port 8000, and the seeded
+  hosts get your port, at the same two prefixes.
+- Never put a backend host in `allowed_domains`: that opens every backend route.
+- Generic egress is gated by `egress_ports` (80, 443), defined in `squid.conf` only. A fragment
+  line `acl Safe_ports port …` still parses but opens nothing.
+
+### Migrating a legacy backend fragment
+
+The old pattern listed the backend in `allowed_domains` and widened `Safe_ports` to its port.
+On a port other than 80/443 it now fails closed: every request gets `ERR_EGRESS_PORT`. To migrate:
+
+1. Replace `acl allowed_domains dstdomain <host>` with `acl backend_hosts dstdomain <host>`.
+2. Replace `acl Safe_ports port <port>` with `acl backend_ports port <port>`.
+
+A legacy backend on 80 or 443 keeps working unmigrated, with every route open: migrate it the
+same way. A sentinel host on 8000 needs no fragment, so delete one that only lists it.
 
 ## Example (local, git-ignored): `10-vpn.conf`
 
