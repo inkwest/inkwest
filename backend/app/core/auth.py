@@ -99,6 +99,23 @@ class AuthError(Exception):
     pass
 
 
+def _idp_error_fields(response: httpx.Response) -> dict[str, Any]:
+    """RFC 6749 §5.2 error fields of a token endpoint response (e.g. Entra AADSTS codes)."""
+    try:
+        body = response.json()
+    except ValueError:
+        return {"status": response.status_code}
+    if not isinstance(body, dict):
+        return {"status": response.status_code}
+    # Security: allowlisted keys only, the raw body is never logged.
+    return {
+        "status": response.status_code,
+        "idp_error": body.get("error"),
+        "idp_error_codes": body.get("error_codes"),
+        "idp_error_description": str(body.get("error_description") or "")[:500],
+    }
+
+
 class OIDCClient:
     """
     OIDC client for authentication.
@@ -139,7 +156,10 @@ class OIDCClient:
                 self._discovery_doc = response.json()
                 return self._discovery_doc
             except httpx.HTTPError as e:
-                logger.error(f"Failed to fetch OIDC discovery document: {e}")
+                logger.error(
+                    "oidc_discovery_fetch_failed",
+                    extra={"reason": str(e), "error_type": type(e).__name__},
+                )
                 raise AuthError(f"Failed to fetch OIDC configuration: {e}")
 
     async def get_authorization_url(self, state: str) -> str:
@@ -212,7 +232,10 @@ class OIDCClient:
                 result: dict[str, Any] = response.json()
                 return result
             except httpx.HTTPError as e:
-                logger.error(f"Failed to exchange authorization code: {e}")
+                extra: dict[str, Any] = {"reason": str(e), "error_type": type(e).__name__}
+                if isinstance(e, httpx.HTTPStatusError):
+                    extra.update(_idp_error_fields(e.response))
+                logger.error("oidc_token_exchange_failed", extra=extra)
                 raise AuthError(f"Failed to exchange code: {e}")
 
     async def validate_id_token(self, id_token: str) -> dict[str, Any]:
@@ -253,7 +276,9 @@ class OIDCClient:
         except jwt.ExpiredSignatureError:
             raise AuthError("ID token has expired")
         except jwt.InvalidTokenError as e:
-            logger.error(f"Invalid ID token: {e}")
+            logger.error(
+                "oidc_id_token_invalid", extra={"reason": str(e), "error_type": type(e).__name__}
+            )
             raise AuthError(f"Invalid ID token: {e}")
 
     def extract_roles(self, claims: dict[str, Any]) -> list[str]:
