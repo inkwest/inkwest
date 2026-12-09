@@ -105,6 +105,11 @@ _locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
 _reaper_task: asyncio.Task[None] | None = None
 
 
+def session_lock(session_id: str) -> asyncio.Lock:
+    """The per-session lock :func:`teardown` holds over its rmtree of the session dir."""
+    return _locks[session_id]
+
+
 def _now() -> float:
     return asyncio.get_running_loop().time()
 

@@ -36,7 +36,7 @@ from app.services.compaction import (
     write_boundary,
 )
 from app.services.events import ChatEvent, done_event, error_event
-from app.services.messages import get_session_messages, save_message
+from app.services.messages import get_session_messages, save_message, save_session_event
 
 # Same shims as test_messages: teach SQLite to render the Postgres column types the models
 # declare. Re-registering for the same (type, dialect) replaces an identical handler.
@@ -2346,3 +2346,206 @@ async def test_abandon_spares_a_file_renamed_over_the_archive(
         [e async for e in orchestrate_compaction(db=db, session_id=str(sid))]
 
     assert (inkwest / "history-1.md").read_text() == "THEIRS"
+
+
+# --- artifact rows (spec 008) -----------------------------------------------------
+
+ARTIFACTS = {
+    "artifact_id": "b" * 32,
+    "files": [{"name": "pods.csv", "content_type": "text/csv; charset=utf-8", "size": 12}],
+}
+
+
+async def _artifacts_row(db: AsyncSession, sid: uuid.UUID) -> None:
+    assert await save_session_event(db, sid, "artifacts", "created", payload=ARTIFACTS) is True
+
+
+async def test_unwritten_session_event_reports_false() -> None:
+    """The artifact capture drops its snapshot on False; callers that ignore it still work."""
+    unbound = cast("AsyncSession", SimpleNamespace(bind=None))
+    assert await save_session_event(unbound, uuid.uuid4(), "artifacts", "created") is False
+
+
+async def test_artifact_rows_stay_out_of_the_model_context(db: AsyncSession) -> None:
+    """008-AC11: the card row is UI-only, and the window keeps alternating around it."""
+    sid = await _session(db)
+    await save_message(db, sid, "user", "q1")
+    await save_message(db, sid, "assistant", "a1")
+    await _artifacts_row(db, sid)
+    await save_message(db, sid, "user", "q2")
+    await save_message(db, sid, "assistant", "a2 part one")
+    await _artifacts_row(db, sid)
+    await save_message(db, sid, "assistant", "a2 part two")
+
+    out = await get_session_messages(db, sid)
+    assert [m["role"] for m in out] == ["user", "assistant", "user", "assistant"]
+    assert out[3]["content"] == "a2 part one\n\na2 part two"
+    stored = (await db.execute(select(Message).where(Message.role == "system"))).scalars().all()
+    assert [r.content for r in stored] == [
+        {"type": "session_event", "subject": "artifacts", "action": "created", **ARTIFACTS}
+    ] * 2
+
+
+async def test_artifact_rows_do_not_move_the_compaction_cut(db: AsyncSession) -> None:
+    """008-AC11: an artifact row on either side of a boundary neither slices the transcript
+    nor counts as something left to compact."""
+    sid = await _session(db)
+    await save_message(db, sid, "user", "q1")
+    await save_message(db, sid, "assistant", "a1")
+    await _artifacts_row(db, sid)
+    await _boundary(db, sid, "summary")
+    await _artifacts_row(db, sid)
+    assert await has_compactable_rows(db, sid) is False
+
+    await save_message(db, sid, "user", "q2")
+    await save_message(db, sid, "assistant", "a2")
+    await _artifacts_row(db, sid)
+    await save_message(db, sid, "user", "q3")
+
+    out = await get_session_messages(db, sid)
+    assert [m["content"] for m in out] == ["q2", "a2", "q3"]
+
+
+@pytest.mark.parametrize("fail", [False, True])
+async def test_compaction_turn_captures_like_any_turn(
+    db: AsyncSession,
+    maker: async_sessionmaker[AsyncSession],
+    sandbox_settings: Any,
+    fail: bool,
+) -> None:
+    """Compaction turns capture too: the rollback only deletes conversation rows, so the
+    artifact row survives an abandoned compaction, and after a committed one it lands past
+    the boundary, out of the model context."""
+    from app.services.turn_runner import TURN_END, TurnRunner
+
+    sid = await _session(db)
+    await save_message(db, sid, "user", "q")
+    await save_message(db, sid, "assistant", "a")
+    capture = MagicMock(return_value=ARTIFACTS)
+    with (
+        patch("app.services.turn_runner.async_session_maker", maker),
+        patch(
+            "app.services.turn_runner.get_settings",
+            return_value=SimpleNamespace(sandbox_enabled=True),
+        ),
+        patch("app.services.turn_runner.artifacts.capture", capture),
+        patch(
+            "app.services.compaction.get_orchestrator",
+            _engine(db, sid, rows=[] if fail else ["the summary"], fail=fail),
+        ),
+    ):
+        runner = TurnRunner()
+        assert await runner.start(str(sid), orchestrate_compaction, {"session_id": str(sid)})
+        sub = await runner.subscribe(str(sid))
+        assert sub is not None
+        events, queue = list(sub[0]), sub[1]
+        while (item := await asyncio.wait_for(queue.get(), timeout=5)) is not TURN_END:
+            events.append(item)
+
+    capture.assert_called_once()
+    types = [e["type"] for e in events]
+    assert types.count("artifacts") == 1
+    rows = (
+        (
+            await db.execute(
+                select(Message)
+                .where(Message.session_id == sid)
+                .order_by(Message.created_at, Message.id)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    kinds = [r.content.get("subject") if r.role == "system" else r.role for r in rows]
+    if fail:
+        assert types == ["error", "error", "artifacts"]
+        assert kinds == ["user", "assistant", "artifacts"]
+        assert len(await get_session_messages(db, sid)) == 2
+    else:
+        assert types == ["artifacts", "done", "context_compacted"]
+        assert kinds == ["user", "assistant", "assistant", "context", "artifacts"]
+        assert await get_session_messages(db, sid) == []
+
+
+async def _run_artifact_turn(
+    maker: async_sessionmaker[AsyncSession], sid: uuid.UUID, orchestrate: Any, capture: Any
+) -> list[dict[str, Any]]:
+    from app.services.turn_runner import TURN_END, TurnRunner
+
+    with (
+        patch("app.services.turn_runner.async_session_maker", maker),
+        patch(
+            "app.services.turn_runner.get_settings",
+            return_value=SimpleNamespace(sandbox_enabled=True),
+        ),
+        patch("app.services.turn_runner.artifacts.capture", capture),
+    ):
+        runner = TurnRunner()
+        assert await runner.start(str(sid), orchestrate, {})
+        sub = await runner.subscribe(str(sid))
+        assert sub is not None
+        events, queue = list(sub[0]), sub[1]
+        while (item := await asyncio.wait_for(queue.get(), timeout=5)) is not TURN_END:
+            events.append(item)
+    return events
+
+
+async def _kinds(db: AsyncSession, sid: uuid.UUID) -> list[str]:
+    rows = (
+        await db.scalars(
+            select(Message)
+            .where(Message.session_id == sid)
+            .order_by(Message.created_at, Message.id)
+        )
+    ).all()
+    return [r.content.get("subject") if r.role == "system" else r.role for r in rows]
+
+
+async def test_artifact_row_sorts_after_the_answer_written_after_done(
+    db: AsyncSession, maker: async_sessionmaker[AsyncSession]
+) -> None:
+    """The engines persist the final answer after yielding `done`: the card row must still
+    sort below it once reloaded."""
+    sid = await _session(db)
+    await save_message(db, sid, "user", "q")
+
+    async def orchestrate(db: AsyncSession, **kwargs: Any) -> AsyncIterator[ChatEvent]:
+        yield done_event()
+        await save_message(db, sid, "assistant", "the answer")
+
+    events = await _run_artifact_turn(maker, sid, orchestrate, MagicMock(return_value=ARTIFACTS))
+
+    assert [e["type"] for e in events] == ["artifacts", "done"]
+    assert await _kinds(db, sid) == ["user", "assistant", "artifacts"]
+
+
+async def test_row_committed_despite_a_reported_failure_keeps_its_snapshot(
+    db: AsyncSession, maker: async_sessionmaker[AsyncSession], sandbox_settings: Any
+) -> None:
+    """A commit whose ack is lost still wrote the row: its files must stay servable."""
+    from app.services import turn_runner
+
+    sid = await _session(db)
+    snap = sandbox_settings / str(sid) / "artifacts" / ARTIFACTS["artifact_id"]
+
+    def capture(session_id: str, since_ns: int) -> dict[str, Any]:
+        snap.mkdir(parents=True)
+        (snap / "pods.csv").write_text("a,b\n")
+        return ARTIFACTS
+
+    async def ack_lost(*args: Any, **kwargs: Any) -> bool:
+        assert await save_session_event(*args, **kwargs)
+        return False
+
+    async def orchestrate(**kwargs: Any) -> AsyncIterator[ChatEvent]:
+        yield done_event()
+
+    with patch("app.services.turn_runner.save_session_event", ack_lost):
+        await _run_artifact_turn(maker, sid, orchestrate, MagicMock(side_effect=capture))
+
+    assert snap.exists()
+    assert await _kinds(db, sid) == ["artifacts"]
+    with patch("app.services.turn_runner.async_session_maker", maker):
+        assert await turn_runner._artifacts_row_exists(str(sid), ARTIFACTS["artifact_id"])
+        assert not await turn_runner._artifacts_row_exists(str(sid), "c" * 32)
+        assert not await turn_runner._artifacts_row_exists(str(uuid.uuid4()), "b" * 32)

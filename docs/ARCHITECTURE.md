@@ -126,6 +126,7 @@ backend/app/
 | `tool_start` | server -> client | Tool execution starting |
 | `tool_result` | server -> client | Tool output |
 | `context_compacted` | server -> client | A compaction boundary was written (row id, timestamp, and the persisted row content) |
+| `artifacts` | server -> client | Files the turn wrote to `/workdir/artifacts/` were captured (`{artifact_id, files}`, each file `{name, content_type, size}`); sent before `done`, or after `error` on a failed turn |
 | `done` | server -> client | Response complete (metadata carries the turn's cumulative token counts and `context_tokens`, the last model call's prompt for the context gauge, when the engine reported any (a stopped inkwest-agent turn and the no-terminal fallback carry only `stopped`); `stopped: true` if cancelled) |
 | `error` | server -> client | Error occurred |
 

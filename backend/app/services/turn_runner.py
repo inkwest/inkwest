@@ -24,13 +24,21 @@ sockets to the replica running its turn, or move the buffer to shared storage.
 import asyncio
 import contextvars
 import logging
+import os
+import shutil
 import time
+import uuid
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+from sqlalchemy import select
+
 from app.core import metrics
+from app.core.config import get_settings
 from app.core.database import async_session_maker
+from app.models.message import Message
+from app.services import artifacts, sandbox
 from app.services.events import ChatEvent, error_event
 from app.services.messages import save_session_event
 
@@ -42,6 +50,9 @@ TURN_END = object()
 # The abort marker is a one-line transcript summary; full error detail lives in the
 # logs. A CLI RuntimeError can embed a stderr tail, so cap what gets persisted.
 _ABORT_REASON_MAX = 500
+
+# How long a turn waits for the previous turn's tail (rows written after its `done`).
+_PREV_TURN_WAIT_S = 5.0
 
 Orchestrator = Callable[..., AsyncIterator[ChatEvent]]
 
@@ -91,6 +102,48 @@ async def _persist_abort_marker(session_id: str, reason: str | None) -> None:
             await save_session_event(db, session_id, "turn", "aborted", [{"reason": reason}])
     except Exception:  # noqa: BLE001 — the marker must never mask the turn's outcome
         logger.warning("abort_marker_persist_failed", extra={"session_id": session_id})
+
+
+async def _artifacts_row_exists(session_id: str, artifact_id: str) -> bool:
+    """Whether the session holds the ``artifacts`` row of ``artifact_id``, read afresh."""
+    # ponytail: scans the session's system rows in Python; only on a failed write.
+    async with async_session_maker() as db:
+        contents = await db.scalars(
+            select(Message.content).where(
+                Message.session_id == uuid.UUID(session_id), Message.role == "system"
+            )
+        )
+        return any(
+            isinstance(c, dict)
+            and c.get("subject") == "artifacts"
+            and c.get("artifact_id") == artifact_id
+            for c in contents
+        )
+
+
+async def _record_artifacts(session_id: str, captured: dict[str, Any]) -> None:
+    """Persist the turn's ``artifacts`` row; drop the snapshot only when it surely has none.
+
+    Never raises. A live card whose row failed answers 404 and is gone on reload: accepted.
+    """
+    artifact_id = captured["artifact_id"]
+    try:
+        async with async_session_maker() as db:
+            if await save_session_event(db, session_id, "artifacts", "created", payload=captured):
+                return
+        # The commit can land and its ack be lost: dropping the files would orphan the row.
+        if await _artifacts_row_exists(session_id, artifact_id):
+            logger.warning(
+                "artifacts_row_written_despite_error",
+                extra={"session_id": session_id, "artifact_id": artifact_id},
+            )
+            return
+        # Unrecorded, the snapshot is unreachable yet counts toward the session quota.
+        snap = os.path.join(sandbox.session_dir(session_id), artifacts.SNAPSHOT_DIR, artifact_id)
+        await asyncio.to_thread(shutil.rmtree, snap, ignore_errors=True)
+    except Exception:
+        # Unknown outcome (the check itself failed): keep the files rather than risk a 404.
+        logger.exception("artifacts_record_failed", extra={"session_id": session_id})
 
 
 class TurnRunner:
@@ -157,13 +210,15 @@ class TurnRunner:
             existing = self._turns.get(session_id)
             if existing is not None and not existing.done:
                 return False
+            # Still registered after `done` while its tail runs; evicted only on its last step.
+            prev_task = existing.task if existing is not None else None
             turn = _Turn(session_id=session_id, cancel_event=asyncio.Event())
             self._turns[session_id] = turn
             # Wake sockets waiting for a turn so their follow loop subscribes to it.
             for fut in self._turn_waiters.pop(session_id, []):
                 if not fut.done():
                     fut.set_result(None)
-        turn.task = asyncio.create_task(self._run(turn, orchestrate, orchestrate_kwargs))
+        turn.task = asyncio.create_task(self._run(turn, orchestrate, orchestrate_kwargs, prev_task))
         return True
 
     async def subscribe(
@@ -196,11 +251,27 @@ class TurnRunner:
         if turn is not None:
             turn.cancel_event.set()
 
-    async def _run(self, turn: _Turn, orchestrate: Orchestrator, kwargs: dict[str, Any]) -> None:
+    async def _run(
+        self,
+        turn: _Turn,
+        orchestrate: Orchestrator,
+        kwargs: dict[str, Any],
+        prev_task: asyncio.Task[None] | None = None,
+    ) -> None:
+        if prev_task is not None and not prev_task.done():
+            # The slot frees on `done`, but the engines write their answer (and we the artifacts
+            # row) after it: our user row must sort below them. Bounded, never cancels it.
+            _, pending = await asyncio.wait({prev_task}, timeout=_PREV_TURN_WAIT_S)
+            if pending:
+                logger.warning("turn_previous_tail_slow", extra={"session_id": turn.session_id})
         # chat_turns_total is recorded in the dispatcher (labeled engine+model); here we only
         # track in-flight saturation, duration and errors (engine-agnostic).
         metrics.chat_turns_active.inc()
         started_at = time.monotonic()
+        started_ns = time.time_ns()
+        # Once per turn, on `done` or in the finally (008-AC12); no workdir without the sandbox.
+        capture_pending = get_settings().sandbox_enabled
+        captured: dict[str, Any] | None = None
         # Count both a raised exception and an emitted terminal error event (provider API
         # error, max-iterations) — the orchestrators surface those as events, not raises.
         # `abort_reason` doubles as the persisted abort marker's text (see the finally).
@@ -216,6 +287,10 @@ class TurnRunner:
                         abort_reason = event.content or abort_reason
                     elif event.type == "done":
                         completed = True
+                        if capture_pending:
+                            # Before `done`: the client must hold the card when the turn ends.
+                            capture_pending = False
+                            captured = await self._capture_artifacts(turn, started_ns)
                     # Free the slot atomically with emitting the terminal `done` event
                     # (see _emit): a client that sends its next turn the instant it
                     # receives `done` — e.g. flushing a client-side message queue — would
@@ -227,6 +302,16 @@ class TurnRunner:
             logger.exception("Turn failed", extra={"session_id": turn.session_id})
             await self._emit(turn, error_event("An unexpected server error occurred").to_dict())
         finally:
+            # A cancelled task means loop teardown: the turn is lost anyway (interrupted-turn
+            # flow), don't hold shutdown on file copies.
+            task = asyncio.current_task()
+            if capture_pending and not (task is not None and task.cancelling()):
+                captured = await self._capture_artifacts(turn, started_ns)
+            if captured is not None:
+                # The engines write their final answer after yielding `done`: recorded once the
+                # orchestrator is exhausted, the card sorts below the answer, and before the
+                # abort marker, which stays the last row of an aborted turn.
+                await _record_artifacts(turn.session_id, captured)
             if errored and not completed and not _no_abort_marker.get():
                 # `not completed`: the CLI orchestrator can yield an error AFTER done (its
                 # post-stream process.wait() cap) — a cleanup failure on a finished answer,
@@ -251,6 +336,23 @@ class TurnRunner:
                     del self._turns[turn.session_id]
             for queue in subscribers:
                 queue.put_nowait(TURN_END)
+
+    async def _capture_artifacts(self, turn: _Turn, since_ns: int) -> dict[str, Any] | None:
+        """Snapshot the turn's artifacts and push them live; the row is written later.
+
+        Never raises: artifacts must not change the turn's outcome.
+        """
+        try:
+            # A session delete's rmtree must not interleave with the snapshot's mkdir, which
+            # would leave the deleted conversation's files on disk.
+            async with sandbox.session_lock(turn.session_id):
+                captured = await asyncio.to_thread(artifacts.capture, turn.session_id, since_ns)
+            if captured is not None:
+                await self._emit(turn, ChatEvent(type="artifacts", metadata=captured).to_dict())
+            return captured
+        except Exception:
+            logger.exception("artifacts_turn_capture_failed", extra={"session_id": turn.session_id})
+            return None
 
     async def _emit(self, turn: _Turn, payload: dict[str, Any], *, terminal: bool = False) -> None:
         async with self._lock:

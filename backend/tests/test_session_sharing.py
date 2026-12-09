@@ -1110,6 +1110,8 @@ async def test_dev_switch_404_under_oidc(authenticated_client: AsyncClient) -> N
         {"type": "error", "content": "boto3 AccessDenied for arn:aws:iam::123"},
         {"type": "search_results", "metadata": {"results": [{"url": "x"}]}},
         {"type": "some_future_event", "content": "unknown"},
+        # Share-page artifacts ship with their token-scoped route (spec 008 phase 4).
+        {"type": "artifacts", "metadata": {"artifact_id": "a" * 32, "files": []}},
     ],
 )
 def test_sanitize_shared_event_drops_internal_events(payload: dict) -> None:
