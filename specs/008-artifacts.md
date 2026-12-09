@@ -111,9 +111,9 @@ second site on `localhost`, artifact served with the AC5 headers inside
 - [ ] **AC2** The card from AC1 is still there after a page reload, for the owner and for an
   accepted participant.
 - [ ] **AC3** A participant watching the turn live sees the card appear without reloading.
-- [ ] **AC4** Given turn N captured `report.html` and turn N+1 rewrites it, then turn N+1 gets
+- [x] **AC4** Given turn N captured `report.html` and turn N+1 rewrites it, then turn N+1 gets
   its own card and turn N's card still serves turn N's bytes.
-- [ ] **AC5** Every response of the artifact route carries `Content-Security-Policy` with
+- [x] **AC5** Every response of the artifact route carries `Content-Security-Policy` with
   `sandbox allow-scripts`, `default-src 'none'`, `script-src 'unsafe-inline'` (no host),
   `connect-src 'none'` and `frame-ancestors 'self'`, plus `X-Frame-Options: SAMEORIGIN` and
   `X-Content-Type-Options: nosniff`, whatever the content type, in dev and in prod.
@@ -121,24 +121,24 @@ second site on `localhost`, artifact served with the AC5 headers inside
   in its card cannot read `document.cookie`, cannot access `window.parent.document`, cannot
   `fetch('/api/me')`, and neither `location.href`, `window.top.location`, `window.open` nor a
   `<meta http-equiv=refresh>` reaches another site (the probe table above, as a test).
-- [ ] **AC7** The response is `Content-Disposition: inline` only when `Sec-Fetch-Dest` is
+- [x] **AC7** The response is `Content-Disposition: inline` only when `Sec-Fetch-Dest` is
   `iframe` or `image` and `?download=1` is absent; every other case (top-level `document`,
   header missing, `?download=1`) gets `attachment` with the artifact's sanitized file name.
-- [ ] **AC8** The route answers 401 without a session, 403 to a user with no read access, 404
+- [x] **AC8** The route answers 401 without a session, 403 to a user with no read access, 404
   for an unknown session, artifact id or name, and 404 for a name with a path separator or a
   dot segment.
-- [ ] **AC9** Capture skips, and logs, each of: a symlink, a non-regular file, a dotfile, a
+- [x] **AC9** Capture skips, and logs, each of: a symlink, a non-regular file, a dotfile, a
   subdirectory, a file over `artifact_max_bytes`, an extension outside the allowlist, files
   beyond `artifact_max_per_turn`. When `/workdir/artifacts` itself is a symlink, nothing is
   captured and nothing outside the workdir is read.
-- [ ] **AC10** The `Content-Type` of an artifact comes from its extension through a fixed map,
+- [x] **AC10** The `Content-Type` of an artifact comes from its extension through a fixed map,
   never from its content.
-- [ ] **AC11** Artifact rows are not sent to the model (`get_session_messages` leaves them out)
+- [x] **AC11** Artifact rows are not sent to the model (`get_session_messages` leaves them out)
   and do not break compaction or the alternation of the message window.
-- [ ] **AC12** A turn that errors or is cancelled still captures the files written before it
+- [x] **AC12** A turn that errors or is cancelled still captures the files written before it
   stopped.
-- [ ] **AC13** With the sandbox off, the prompt has no artifact line and no capture runs.
-- [ ] **AC14** Deleting the conversation removes its artifact files; the route then answers 404.
+- [x] **AC13** With the sandbox off, the prompt has no artifact line and no capture runs.
+- [x] **AC14** Deleting the conversation removes its artifact files; the route then answers 404.
 - [ ] **AC15** An SVG artifact renders through `<img>` (its scripts never run); a PDF or any
   other non-previewable type shows a download chip with name and size.
 - [ ] **AC16** The HTML preview iframe loads lazily, has `sandbox="allow-scripts"` without
@@ -160,7 +160,7 @@ second site on `localhost`, artifact served with the AC5 headers inside
 - [ ] **AC19** A share-link viewer sees the artifact cards of the shared conversation through a
   token-scoped route carrying the AC5 headers and the AC7 disposition rule; a revoked or unknown
   token answers 404.
-- [ ] **AC20** The app page CSP (`main.py` security middleware) keeps `frame-src` at `'self'`
+- [x] **AC20** The app page CSP (`main.py` security middleware) keeps `frame-src` at `'self'`
   or narrower (today inherited from `default-src 'self'`); a test fails if either widens.
 
 ## Phases
