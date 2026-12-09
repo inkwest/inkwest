@@ -438,6 +438,29 @@ async def test_provision_binds_shared_creds_volume(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_provision_drops_mknod_from_the_conversation_container(tmp_path):
+    """008-AC9: no device node can be planted where the backend reads artifacts."""
+    settings = _settings(tmp_path)
+    runs: dict[str, list[str]] = {}
+
+    async def fake_docker(*args, **kwargs):
+        if args[0] == "run":
+            image = settings.sandbox_toolbox_image
+            runs["conv" if image in args else "proxy"] = list(args)
+        return (0, "", "")
+
+    with (
+        patch.object(sandbox, "get_settings", return_value=settings),
+        patch.object(sandbox, "_docker", fake_docker),
+        patch.object(sandbox, "_wait_healthy", AsyncMock()),
+    ):
+        await sandbox.provision("sid")
+
+    assert "--cap-drop=MKNOD" in runs["conv"]
+    assert "--cap-drop=MKNOD" not in runs["proxy"]
+
+
+@pytest.mark.asyncio
 async def test_provision_mounts_squid_confd_only_when_set(tmp_path):
     """The proxy bind-mounts the conf.d drop-in dir read-only at /conf.d (so squid.conf's
     `include /conf.d/*.conf` resolves to local ACL fragments) ONLY when sandbox_squid_confd

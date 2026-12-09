@@ -347,13 +347,20 @@ def mount_spa(app: FastAPI, static_dir: Path) -> bool:
     return True
 
 
-# The combined prod image bakes the built frontend into ./static; in dev the
-# dir doesn't exist (vite serves the SPA) so the API-info root is kept instead.
-if mount_spa(app, Path(__file__).resolve().parent.parent / "static"):
-    # Compensate what nginx provided in the split-image layout: response
-    # compression and browser security headers (CSP kept in sync with the
-    # values previously set in frontend/nginx.conf).
-    app.add_middleware(GZipMiddleware, minimum_size=1024)
+# connect-src 'self' also covers same-origin ws/wss (CSP3) — the SPA and the WebSocket are
+# same-origin in the combined image, so no wildcard ws: is needed. blob: lets attachment
+# thumbnails render — they're fetched with the auth header then shown via
+# URL.createObjectURL() (a same-origin blob: URL). frame-src, inherited from default-src,
+# is what stops a rendered artifact from navigating its frame to another site (spec 008).
+APP_CSP = (
+    "default-src 'self'; script-src 'self'; connect-src 'self'; "
+    "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "
+    "frame-ancestors 'none'"
+)
+
+
+def install_security_headers(app: FastAPI) -> None:
+    """Browser security headers; ``setdefault`` lets a route set its own (artifacts)."""
 
     @app.middleware("http")
     async def security_headers(request: Request, call_next: RequestResponseEndpoint) -> Response:
@@ -361,16 +368,7 @@ if mount_spa(app, Path(__file__).resolve().parent.parent / "static"):
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("X-Frame-Options", "DENY")
         response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
-        response.headers.setdefault(
-            "Content-Security-Policy",
-            # connect-src 'self' also covers same-origin ws/wss (CSP3) — the SPA and the
-            # WebSocket are same-origin in the combined image, so no wildcard ws: is needed.
-            # blob: lets attachment thumbnails render — they're fetched with the auth
-            # header then shown via URL.createObjectURL() (a same-origin blob: URL).
-            "default-src 'self'; script-src 'self'; connect-src 'self'; "
-            "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "
-            "frame-ancestors 'none'",
-        )
+        response.headers.setdefault("Content-Security-Policy", APP_CSP)
         # HSTS only in production (served over HTTPS via the ALB); pointless/counter-
         # productive on plain-HTTP localhost in dev.
         if settings.app_env == "production":
@@ -378,6 +376,16 @@ if mount_spa(app, Path(__file__).resolve().parent.parent / "static"):
                 "Strict-Transport-Security", "max-age=63072000; includeSubDomains"
             )
         return response
+
+
+# The combined prod image bakes the built frontend into ./static; in dev the
+# dir doesn't exist (vite serves the SPA) so the API-info root is kept instead.
+if mount_spa(app, Path(__file__).resolve().parent.parent / "static"):
+    # Compensate what nginx provided in the split-image layout: response
+    # compression and browser security headers (CSP kept in sync with the
+    # values previously set in frontend/nginx.conf).
+    app.add_middleware(GZipMiddleware, minimum_size=1024)
+    install_security_headers(app)
 
 else:
 

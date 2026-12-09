@@ -68,15 +68,20 @@ SERVE_HEADERS = {
 }
 
 
-def content_disposition(filename: str) -> str:
-    """``inline`` for raster images (thumbnails), ``attachment`` for everything else."""
-    ext = os.path.splitext(filename)[1].lower().lstrip(".")
-    kind = "inline" if ext in _INLINE_EXTENSIONS else "attachment"
-    # Same encoding as Starlette's FileResponse: RFC 5987 form for any non-token name.
+def format_content_disposition(kind: str, filename: str) -> str:
+    """``<kind>; filename=…``, RFC 5987-encoded when the name is not a plain token."""
+    # Same encoding as Starlette's FileResponse.
     quoted = quote(filename)
     if quoted != filename:
         return f"{kind}; filename*=utf-8''{quoted}"
     return f'{kind}; filename="{filename}"'
+
+
+def content_disposition(filename: str) -> str:
+    """``inline`` for raster images (thumbnails), ``attachment`` for everything else."""
+    ext = os.path.splitext(filename)[1].lower().lstrip(".")
+    kind = "inline" if ext in _INLINE_EXTENSIONS else "attachment"
+    return format_content_disposition(kind, filename)
 
 
 def validate_extension(filename: str) -> None:

@@ -258,7 +258,7 @@ def _link_no_clobber(src: str, dst_dir_fd: int, names: Iterable[str]) -> str:
 Published = tuple[str, tuple[int, int]]
 
 
-def _open_workdir_dir(session_id: str, segments: list[str]) -> int:
+def open_workdir_dir(session_id: str, segments: list[str]) -> int:
     """Open ``<workdir>/<segments…>`` as a directory fd, refusing symlinked segments.
 
     Returns an fd the caller must close. ``O_NOFOLLOW`` makes the *kernel* refuse a
@@ -403,7 +403,7 @@ def remove_workdir_file(session_id: str, published: Published) -> None:
     relpath, identity = published
     parts = _workdir_parts(relpath)
     try:
-        dir_fd = _open_workdir_dir(session_id, parts[:-1])
+        dir_fd = open_workdir_dir(session_id, parts[:-1])
     except (OSError, ValueError):
         return
     try:
@@ -699,6 +699,8 @@ async def provision(session_id: str, user_id: str | None = None) -> Sandbox:
             settings.sandbox_memory_limit,
             "--pids-limit",
             str(settings.sandbox_pids_limit),
+            # Security: no device nodes, which the backend could open while reading artifacts.
+            "--cap-drop=MKNOD",
         ]
         if settings.sandbox_env_file:
             conv_run += ["--env-file", settings.sandbox_env_file]
