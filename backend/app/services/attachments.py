@@ -11,6 +11,8 @@ they can be unit-tested without HTTP or a database.
 
 import os
 import re
+import stat
+from urllib.parse import quote
 
 from app.core.config import get_settings
 from app.services.sandbox import workdir_path
@@ -45,13 +47,36 @@ def safe_basename(original: str) -> str:
 
 def unique_name(work_dir: str, name: str) -> str:
     """Return ``name``, or ``name-1``, ``name-2``… if it already exists in work_dir."""
-    if not os.path.exists(os.path.join(work_dir, name)):
+    # lexists: a dangling symlink planted by the sandbox counts as taken.
+    if not os.path.lexists(os.path.join(work_dir, name)):
         return name
     stem, ext = os.path.splitext(name)
     i = 1
-    while os.path.exists(os.path.join(work_dir, f"{stem}-{i}{ext}")):
+    while os.path.lexists(os.path.join(work_dir, f"{stem}-{i}{ext}")):
         i += 1
     return f"{stem}-{i}{ext}"
+
+
+# Rendered inline by the browser; everything else is served as a download.
+_INLINE_EXTENSIONS = frozenset({"png", "jpg", "jpeg", "gif", "webp"})
+
+# The workdir is sandbox-writable, so a served file may be agent-authored HTML/SVG/JS:
+# render it, if ever, in an opaque origin with no network, never on the app origin.
+SERVE_HEADERS = {
+    "Content-Security-Policy": "sandbox; default-src 'none'; img-src 'self' data:",
+    "X-Content-Type-Options": "nosniff",
+}
+
+
+def content_disposition(filename: str) -> str:
+    """``inline`` for raster images (thumbnails), ``attachment`` for everything else."""
+    ext = os.path.splitext(filename)[1].lower().lstrip(".")
+    kind = "inline" if ext in _INLINE_EXTENSIONS else "attachment"
+    # Same encoding as Starlette's FileResponse: RFC 5987 form for any non-token name.
+    quoted = quote(filename)
+    if quoted != filename:
+        return f"{kind}; filename*=utf-8''{quoted}"
+    return f'{kind}; filename="{filename}"'
 
 
 def validate_extension(filename: str) -> None:
@@ -61,15 +86,44 @@ def validate_extension(filename: str) -> None:
         raise AttachmentError(f"File type '.{ext or '?'}' is not allowed")
 
 
+def _check_flat_name(filename: str) -> None:
+    # Attachments are flat basenames; reject separators and dot segments outright.
+    if filename != os.path.basename(filename) or filename in ("", ".", ".."):
+        raise AttachmentError("Invalid attachment name")
+
+
+def read_existing(session_id: str, filename: str) -> bytes:
+    """Read a stored attachment's bytes, capped at ``attachment_max_bytes``.
+
+    Reads from the descriptor it opened, never by name again: the sandbox can swap the
+    file for a symlink at any moment, so a check-then-open would serve any host file.
+    """
+    _check_flat_name(filename)
+    limit = get_settings().attachment_max_bytes
+    # workdir_path's own components are backend-owned; only the last one is sandbox-writable.
+    # O_NONBLOCK: opening a planted FIFO must fail the type check, not wait for a writer.
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    try:
+        fd = os.open(os.path.join(workdir_path(session_id), filename), flags)
+    except OSError as e:
+        raise AttachmentError("Attachment not found") from e
+    with os.fdopen(fd, "rb") as f:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise AttachmentError("Attachment not found")
+        data = f.read(limit + 1)
+    if len(data) > limit:
+        raise AttachmentError("Attachment too large")
+    return data
+
+
 def resolve_existing(session_id: str, filename: str) -> str:
     """Resolve a stored attachment's host path, confined to the workdir.
 
     Rejects any name carrying a path component and any resolved path that escapes the
     workdir (traversal / symlink). Raises :class:`AttachmentError` if missing.
     """
-    # Attachments are flat basenames; reject separators and dot segments outright.
-    if filename != os.path.basename(filename) or filename in ("", ".", ".."):
-        raise AttachmentError("Invalid attachment name")
+    _check_flat_name(filename)
     work_dir = workdir_path(session_id)
     root = os.path.realpath(work_dir)
     path = os.path.realpath(os.path.join(work_dir, filename))
@@ -100,10 +154,19 @@ def write_attachment(
     os.makedirs(work_dir, exist_ok=True)
     os.chmod(work_dir, 0o777)  # noqa: S103 — per-conversation dir, as in sandbox.provision
     name = unique_name(work_dir, name)
-    path = os.path.join(work_dir, name)
-    with open(path, "wb") as f:
+    # Security: the sandbox can plant a symlink at this name between the check and the
+    # write; O_EXCL|O_NOFOLLOW refuses it instead of writing through it.
+    try:
+        fd = os.open(
+            os.path.join(work_dir, name),
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o644,
+        )
+    except FileExistsError as e:
+        raise AttachmentError("Attachment name collision, retry the upload") from e
+    with os.fdopen(fd, "wb") as f:
         f.write(data)
-    os.chmod(path, 0o644)  # world-readable — the toolbox runs as a different uid
+        os.fchmod(f.fileno(), 0o644)  # world-readable — the toolbox runs as a different uid
 
     return {
         "filename": name,

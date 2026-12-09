@@ -2,12 +2,13 @@
 Session management routes.
 """
 
+import mimetypes
 from datetime import UTC, datetime
 from typing import Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
-from fastapi.responses import FileResponse
+from fastapi.responses import Response
 from pydantic import BaseModel
 from sqlalchemy import (
     ColumnElement,
@@ -788,18 +789,25 @@ async def get_attachment(
     filename: str,
     current_user: CurrentUser,
     db: AsyncSession = Depends(get_db),
-) -> FileResponse:
-    """Stream a stored attachment back (thumbnail re-render on history reload).
+) -> Response:
+    """Return a stored attachment (thumbnail re-render on history reload).
 
     Not gated on the sandbox flag: previously-uploaded files in a conversation's
     history must stay viewable even if the feature is later turned off.
     """
     await _load_owned_session(session_id, current_user, db)
     try:
-        path = attachments.resolve_existing(str(session_id), filename)
+        data = attachments.read_existing(str(session_id), filename)
     except attachments.AttachmentError as e:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e)) from e
-    return FileResponse(path)
+    return Response(
+        data,
+        media_type=mimetypes.guess_type(filename)[0] or "application/octet-stream",
+        headers={
+            **attachments.SERVE_HEADERS,
+            "Content-Disposition": attachments.content_disposition(filename),
+        },
+    )
 
 
 @router.delete("/{session_id}", status_code=status.HTTP_204_NO_CONTENT)
