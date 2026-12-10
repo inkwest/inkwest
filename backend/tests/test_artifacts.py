@@ -616,6 +616,13 @@ async def test_stream_yields_everything_then_closes(tmp_path: Path) -> None:
     assert f.closed
 
 
+_BASE_CSP = (
+    "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; "
+    "style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; "
+    "frame-ancestors 'self'"
+)
+
+
 @pytest.mark.parametrize(
     ("dest", "download", "kind"),
     [
@@ -631,6 +638,53 @@ def test_serve_headers_disposition(dest: str | None, download: bool, kind: str) 
     """008-AC7: inline only for iframe/image without ?download=1."""
     headers = artifacts.serve_headers("r.html", dest, download)
     assert headers["Content-Disposition"] == f'{kind}; filename="r.html"'
+
+
+@pytest.fixture
+def dev_origin(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(get_settings(), "cors_origins", "")
+    monkeypatch.setattr(get_settings(), "frontend_url", "http://localhost:3000")
+
+
+def test_dropped_frame_origins_are_logged(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A FRONTEND_URL with a trailing slash leaves the dev preview blank: say so at boot."""
+    monkeypatch.setattr(get_settings(), "frontend_url", "http://x")
+    monkeypatch.setattr(get_settings(), "cors_origins", "http://localhost:3000/,https://ok.example")
+
+    with patch.object(artifacts.logger, "warning") as warn:
+        artifacts.warn_dropped_frame_origins()
+
+    warn.assert_called_once_with("artifact_frame_origin_dropped", origin="http://localhost:3000/")
+
+
+@pytest.mark.parametrize(
+    ("frontend_url", "cors_origins", "suffix"),
+    [
+        ("http://localhost:3000", "", " http://localhost:3000"),
+        ("https://app.example", "", " https://app.example"),
+        (
+            "http://ignored:3000",
+            "https://a.example, http://b.example:8080",
+            " https://a.example http://b.example:8080",
+        ),
+        # Malformed values would inject a directive or a source: dropped, the rest kept.
+        ("http://x", "https://ok.example,https://a.example; script-src *", " https://ok.example"),
+        ("http://x", "https://a.example https://evil.example", ""),
+        ("http://x", "https://a.ex\x01ample,https://b.ex\tample", ""),
+        ("http://x", "https://a.example/,*,'unsafe-inline',javascript:x", ""),
+        ("http://x:3000 ;sandbox", "", ""),
+    ],
+)
+def test_serve_csp_frame_ancestors_follow_cors(
+    monkeypatch: pytest.MonkeyPatch, frontend_url: str, cors_origins: str, suffix: str
+) -> None:
+    """008-AC5: frame-ancestors adds exactly the well-formed CORS-trusted origins."""
+    monkeypatch.setattr(get_settings(), "frontend_url", frontend_url)
+    monkeypatch.setattr(get_settings(), "cors_origins", cors_origins)
+
+    csp = artifacts.serve_headers("r.html", "iframe", False)["Content-Security-Policy"]
+
+    assert csp == _BASE_CSP + suffix
 
 
 # ---------------------------------------------------------------------------
@@ -654,11 +708,7 @@ def _captured(root: Path, session: MagicMock, name: str, data: bytes) -> str:
     return str(got["artifact_id"])
 
 
-EXPECTED_CSP = (
-    "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; "
-    "style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; "
-    "frame-ancestors 'self'"
-)
+EXPECTED_CSP = _BASE_CSP + " http://localhost:3000"
 
 
 @pytest.mark.asyncio
@@ -674,6 +724,7 @@ EXPECTED_CSP = (
 async def test_route_header_set(
     authenticated_client: AsyncClient,
     owned_session: MagicMock,
+    dev_origin: None,
     workdir_root: Path,
     name: str,
     data: bytes,
@@ -886,7 +937,7 @@ async def secured_client(mock_user: MagicMock, mock_db: AsyncMock) -> AsyncItera
 
 @pytest.mark.asyncio
 async def test_artifact_headers_survive_the_app_middleware(
-    secured_client: AsyncClient, owned_session: MagicMock, workdir_root: Path
+    secured_client: AsyncClient, owned_session: MagicMock, workdir_root: Path, dev_origin: None
 ) -> None:
     """008-AC5: in prod the app CSP and X-Frame-Options must not override the artifact's."""
     aid = _captured(workdir_root, owned_session, "r.html", b"<p>x</p>")
@@ -897,7 +948,7 @@ async def test_artifact_headers_survive_the_app_middleware(
     )
 
     assert got.status_code == 200
-    assert got.headers["content-security-policy"] == artifacts.SERVE_CSP
+    assert got.headers["content-security-policy"] == EXPECTED_CSP
     assert got.headers["x-frame-options"] == "SAMEORIGIN"
     assert got.headers["content-length"] == "8"
 

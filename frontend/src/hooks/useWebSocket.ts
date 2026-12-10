@@ -3,7 +3,7 @@ import { useChatStore } from '@/store/chat';
 import { useSessionsStore } from '@/store/sessions';
 import { ChatWebSocket } from '@/services/websocket';
 import { ChatEvent } from '@/types/events';
-import { Attachment, Message } from '@/types/api';
+import { ArtifactFile, Attachment, Message } from '@/types/api';
 import { useConnectorsStore } from '@/store/connectors';
 import { useMcpStore } from '@/store/mcp';
 import { ConnectorName } from '@/types/connectors';
@@ -89,6 +89,9 @@ export function useWebSocket(sessionId: string) {
         // be replayed — transcriptForRender hides it live, and `done` drops it so the completed
         // turn isn't a duplicate.
         clearStreamingBlocks();
+        // Every turn opens with this frame and its replay re-sends the turn's own card: a
+        // held card left from a turn that ended while disconnected must not land under this one.
+        useChatStore.getState().clearPendingArtifacts();
         setIsStreaming(true);
         setResumingTurn(true);
         break;
@@ -197,6 +200,9 @@ export function useWebSocket(sessionId: string) {
           }
         }
 
+        // After the assistant message above: the card follows the reply it belongs to.
+        useChatStore.getState().flushArtifacts();
+
         clearStreamingMessage();
         clearToolResults();
         clearStreamingBlocks();
@@ -257,6 +263,30 @@ export function useWebSocket(sessionId: string) {
           });
         }
         break;
+
+      case 'artifacts': {
+        // Same content as the history row, so both render through the same path.
+        const artifactId = event.metadata?.artifact_id;
+        if (typeof artifactId !== 'string') break;
+        // `held`: a `done` follows (the server knows), so wait for the assistant message.
+        useChatStore.getState().addArtifacts(
+          {
+            id: `artifacts-${artifactId}`,
+            session_id: sessionId,
+            role: 'system',
+            content: {
+              type: 'session_event',
+              subject: 'artifacts',
+              action: 'created',
+              artifact_id: artifactId,
+              files: (event.metadata?.files as ArtifactFile[] | undefined) ?? [],
+            },
+            created_at: new Date().toISOString(),
+          },
+          event.metadata?.held === true,
+        );
+        break;
+      }
 
       case 'mcp_tool_ask':
         // The proxy is holding a tool call on this user's decision — stack an ask banner.

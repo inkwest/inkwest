@@ -48,11 +48,13 @@ CONTENT_TYPES = {
 
 # Opaque origin, inline scripts only, no network. Navigation away is blocked by the app
 # page's frame-src, not by this policy (spec 008, isolation probe).
-SERVE_CSP = (
+_SERVE_CSP_BASE = (
     "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; "
     "style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; "
     "frame-ancestors 'self'"
 )
+# A CSP source with `;`, a space or a control char would inject a directive.
+_ORIGIN_RE = re.compile(r"https?://[A-Za-z0-9.-]+(:[0-9]{1,5})?")
 
 WORKDIR_DIR = "artifacts"
 SNAPSHOT_DIR = "artifacts"
@@ -296,11 +298,24 @@ async def stream(f: BinaryIO) -> AsyncIterator[bytes]:
         f.close()
 
 
+def warn_dropped_frame_origins() -> None:
+    """Log each CORS origin serve_csp leaves out: the dev preview then stays blank silently."""
+    for origin in get_settings().cors_origins_list:
+        if not _ORIGIN_RE.fullmatch(origin):
+            logger.warning("artifact_frame_origin_dropped", origin=origin)
+
+
+def serve_csp() -> str:
+    """Artifact CSP; CORS-trusted frontend origins may frame it (the dev SPA is cross-origin)."""
+    origins = [o for o in get_settings().cors_origins_list if _ORIGIN_RE.fullmatch(o)]
+    return " ".join([_SERVE_CSP_BASE, *origins])
+
+
 def serve_headers(name: str, sec_fetch_dest: str | None, download: bool) -> dict[str, str]:
     """Isolation headers for an artifact response; inline only inside a frame or an image."""
     inline = sec_fetch_dest in ("iframe", "image") and not download
     return {
-        "Content-Security-Policy": SERVE_CSP,
+        "Content-Security-Policy": serve_csp(),
         "X-Frame-Options": "SAMEORIGIN",
         "X-Content-Type-Options": "nosniff",
         # The disposition depends on Sec-Fetch-Dest: a cached inline copy must never be

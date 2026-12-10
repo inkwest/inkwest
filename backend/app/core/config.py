@@ -422,6 +422,13 @@ class Settings(BaseSettings):
         return list(seen)
 
     @property
+    def cors_origins_list(self) -> list[str]:
+        """Origins CORS trusts: the CSV override, else the frontend URL."""
+        if self.cors_origins:
+            return [o.strip() for o in self.cors_origins.split(",") if o.strip()]
+        return [self.frontend_url]
+
+    @property
     def push_enabled(self) -> bool:
         """Web Push is on only when every VAPID setting is present."""
         return bool(

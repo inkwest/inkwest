@@ -39,6 +39,18 @@ describe('Modal focus trap', () => {
     expect(first).toHaveFocus();
   });
 
+  it('focus landing on the trailing guard (Tab out of an iframe) returns to the dialog', () => {
+    const { first } = setup();
+    const guard = document.querySelector<HTMLElement>('[data-focus-guard]');
+    expect(guard).not.toBeNull();
+    // The guard sits after the dialog, outside it: the wrap edges must not count it.
+    expect(screen.getByRole('dialog').contains(guard)).toBe(false);
+
+    guard!.focus();
+
+    expect(first).toHaveFocus();
+  });
+
   it('Tab between inner focusables is left to the browser (no preventDefault)', () => {
     const { first } = setup();
     first.focus();

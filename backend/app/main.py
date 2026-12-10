@@ -47,7 +47,7 @@ from app.core.logging import AccessLogMiddleware, access_log_config, get_logger,
 from app.core.metrics_server import start_metrics_server, stop_metrics_server
 from app.core.rate_limit import RateLimitMiddleware
 from app.core.telemetry import shutdown_telemetry
-from app.services import web_push
+from app.services import artifacts, web_push
 from app.services.app_settings import load_settings
 from app.services.auth_cleanup import start_state_cleanup, stop_state_cleanup
 from app.services.connector_cleanup import start_connector_cleanup, stop_connector_cleanup
@@ -230,11 +230,8 @@ elif settings.app_env == "production":
         note="Set TRUSTED_HOSTS to your public hostname(s) to enable Host-header validation.",
     )
 
-cors_origins = (
-    [o.strip() for o in settings.cors_origins.split(",") if o.strip()]
-    if settings.cors_origins
-    else [settings.frontend_url]
-)
+cors_origins = settings.cors_origins_list
+artifacts.warn_dropped_frame_origins()
 # Session auth rides a SameSite=Lax cookie: the browser only sends it to the API
 # when the SPA is same-site as the API (the combined prod image is same-origin;
 # dev :3000/:8000 is same-site localhost). An explicit CORS_ORIGINS override

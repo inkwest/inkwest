@@ -92,7 +92,7 @@ second site on `localhost`, artifact served with the AC5 headers inside
 - Editing an artifact from the UI, version history UI, diffing two versions.
 - Zip download of all artifacts.
 - In-frame PDF preview: Chrome refuses to render a PDF in a sandboxed context. PDFs are
-  download / new tab only.
+  download only, like every non-previewable type.
 - A separate artifact origin (`artifacts.<domain>`): needs DNS, certificate and an ALB rule. The
   CSP `sandbox` directive gives the same opaque origin; revisit if an audit asks for it.
 - Re-scanning older turns: capture is per turn, from now on.
@@ -110,14 +110,16 @@ second site on `localhost`, artifact served with the AC5 headers inside
   for `report.html` after the agent's reply, and the HTML renders in the card's iframe.
 - [ ] **AC2** The card from AC1 is still there after a page reload, for the owner and for an
   accepted participant.
-- [ ] **AC3** A participant watching the turn live sees the card appear without reloading.
+- [x] **AC3** A participant watching the turn live sees the card appear without reloading.
 - [x] **AC4** Given turn N captured `report.html` and turn N+1 rewrites it, then turn N+1 gets
   its own card and turn N's card still serves turn N's bytes.
 - [x] **AC5** Every response of the artifact route carries `Content-Security-Policy` with
   `sandbox allow-scripts`, `default-src 'none'`, `script-src 'unsafe-inline'` (no host),
-  `connect-src 'none'` and `frame-ancestors 'self'`, plus `X-Frame-Options: SAMEORIGIN` and
+  `connect-src 'none'` and `frame-ancestors 'self'` (plus the configured frontend origins, the
+  ones CORS already trusts, so the cross-origin Vite dev server can frame it), plus
+  `X-Frame-Options: SAMEORIGIN` and
   `X-Content-Type-Options: nosniff`, whatever the content type, in dev and in prod.
-- [ ] **AC6** In the prod image, in Firefox and Chromium, script inside an HTML artifact rendered
+- [x] **AC6** In the prod image, in Firefox and Chromium, script inside an HTML artifact rendered
   in its card cannot read `document.cookie`, cannot access `window.parent.document`, cannot
   `fetch('/api/me')`, and neither `location.href`, `window.top.location`, `window.open` nor a
   `<meta http-equiv=refresh>` reaches another site (the probe table above, as a test).
@@ -139,9 +141,9 @@ second site on `localhost`, artifact served with the AC5 headers inside
   stopped.
 - [x] **AC13** With the sandbox off, the prompt has no artifact line and no capture runs.
 - [x] **AC14** Deleting the conversation removes its artifact files; the route then answers 404.
-- [ ] **AC15** An SVG artifact renders through `<img>` (its scripts never run); a PDF or any
+- [x] **AC15** An SVG artifact renders through `<img>` (its scripts never run); a PDF or any
   other non-previewable type shows a download chip with name and size.
-- [ ] **AC16** The HTML preview iframe loads lazily, has `sandbox="allow-scripts"` without
+- [x] **AC16** The HTML preview iframe loads lazily, has `sandbox="allow-scripts"` without
   `allow-same-origin`, and the card offers full screen (in-app modal, same iframe attributes)
   and download.
 - [x] **AC17** The attachment route (`GET /sessions/{id}/attachments/{name}`) answers with
@@ -244,5 +246,8 @@ None.
   the library; the 10 MiB cap leaves room.
 - Phase 1 is its own MR, merged first (answer of 2026-12-09): it closes a hole that exists today.
 - Share page artifacts ship in the first release (answer of 2026-12-09).
+- Artifact `frame-ancestors` adds the CORS-trusted frontend origins (`frontend_url` /
+  `cors_origins`): the dev SPA on :3000 frames the API on :8000; same origin in prod, so no
+  change there. Browsers ignore `X-Frame-Options` when `frame-ancestors` is present.
 - Defaults: `artifact_max_bytes` 10 MiB, `artifact_max_per_turn` 20, allowlist `html, htm, svg,
   png, jpg, jpeg, gif, webp, pdf, csv, tsv, json, md, txt, log, yaml, yml, xml`.

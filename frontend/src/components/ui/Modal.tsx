@@ -38,6 +38,8 @@ const FOCUSABLE = [
   'input:not(:disabled)',
   'select:not(:disabled)',
   'textarea:not(:disabled)',
+  // An artifact preview: keyboard users must be able to reach its content.
+  'iframe',
   '[tabindex]',
 ]
   .map((s) => `${s}:not([tabindex="-1"])`)
@@ -193,6 +195,7 @@ export const Modal = forwardRef<HTMLDivElement, ModalProps>(
                 <h3 className="text-lg font-semibold text-white">{title}</h3>
                 <button
                   onClick={onClose}
+                  aria-label="Close"
                   className="text-gray-400 hover:text-white transition-colors"
                 >
                   <X className="w-5 h-5" />
@@ -204,6 +207,15 @@ export const Modal = forwardRef<HTMLDivElement, ModalProps>(
               {children}
             </div>
           </div>
+          {/* Tab leaving an iframe never reaches the keydown trap (keys stay in the frame's
+              document), so focus lands here next: send it back to the dialog's first control.
+              Outside the dialog node, so FOCUSABLE and the wrap edges ignore it. */}
+          <span
+            tabIndex={0}
+            data-focus-guard=""
+            className="sr-only"
+            onFocus={() => dialogRef.current?.querySelector<HTMLElement>(FOCUSABLE)?.focus()}
+          />
         </div>
       </div>,
       document.body,

@@ -259,8 +259,9 @@ class TurnRunner:
         prev_task: asyncio.Task[None] | None = None,
     ) -> None:
         if prev_task is not None and not prev_task.done():
-            # The slot frees on `done`, but the engines write their answer (and we the artifacts
-            # row) after it: our user row must sort below them. Bounded, never cancels it.
+            # The slot frees on `done` (or early in the finally), but the engines write their
+            # answer (and we the artifacts row) after it: our user row must sort below them.
+            # Bounded, never cancels it.
             _, pending = await asyncio.wait({prev_task}, timeout=_PREV_TURN_WAIT_S)
             if pending:
                 logger.warning("turn_previous_tail_slow", extra={"session_id": turn.session_id})
@@ -290,7 +291,7 @@ class TurnRunner:
                         if capture_pending:
                             # Before `done`: the client must hold the card when the turn ends.
                             capture_pending = False
-                            captured = await self._capture_artifacts(turn, started_ns)
+                            captured = await self._capture_artifacts(turn, started_ns, held=True)
                     # Free the slot atomically with emitting the terminal `done` event
                     # (see _emit): a client that sends its next turn the instant it
                     # receives `done` — e.g. flushing a client-side message queue — would
@@ -302,11 +303,16 @@ class TurnRunner:
             logger.exception("Turn failed", extra={"session_id": turn.session_id})
             await self._emit(turn, error_event("An unexpected server error occurred").to_dict())
         finally:
+            # Freed here when no `done` came, so the artifact copy no longer delays a queued
+            # message; the orchestrator's own tail after `error` still does. Still registered,
+            # so the next start() waits for this task and its rows sort after ours.
+            async with self._lock:
+                turn.done = True
             # A cancelled task means loop teardown: the turn is lost anyway (interrupted-turn
             # flow), don't hold shutdown on file copies.
             task = asyncio.current_task()
             if capture_pending and not (task is not None and task.cancelling()):
-                captured = await self._capture_artifacts(turn, started_ns)
+                captured = await self._capture_artifacts(turn, started_ns, held=False)
             if captured is not None:
                 # The engines write their final answer after yielding `done`: recorded once the
                 # orchestrator is exhausted, the card sorts below the answer, and before the
@@ -329,7 +335,6 @@ class TurnRunner:
             if errored:
                 metrics.turn_errors_total.labels(engine=engine, model=model).inc()
             async with self._lock:
-                turn.done = True
                 subscribers = list(turn.subscribers)
                 # Evict only if still the current turn (don't clobber a newer one).
                 if self._turns.get(turn.session_id) is turn:
@@ -337,10 +342,14 @@ class TurnRunner:
             for queue in subscribers:
                 queue.put_nowait(TURN_END)
 
-    async def _capture_artifacts(self, turn: _Turn, since_ns: int) -> dict[str, Any] | None:
+    async def _capture_artifacts(
+        self, turn: _Turn, since_ns: int, *, held: bool
+    ) -> dict[str, Any] | None:
         """Snapshot the turn's artifacts and push them live; the row is written later.
 
-        Never raises: artifacts must not change the turn's outcome.
+        ``held`` tells the client a `done` follows, so it holds the card until the answer is
+        built; transport only, never persisted. Never raises: artifacts must not change the
+        turn's outcome.
         """
         try:
             # A session delete's rmtree must not interleave with the snapshot's mkdir, which
@@ -348,7 +357,8 @@ class TurnRunner:
             async with sandbox.session_lock(turn.session_id):
                 captured = await asyncio.to_thread(artifacts.capture, turn.session_id, since_ns)
             if captured is not None:
-                await self._emit(turn, ChatEvent(type="artifacts", metadata=captured).to_dict())
+                event = ChatEvent(type="artifacts", metadata={**captured, "held": held})
+                await self._emit(turn, event.to_dict())
             return captured
         except Exception:
             logger.exception("artifacts_turn_capture_failed", extra={"session_id": turn.session_id})

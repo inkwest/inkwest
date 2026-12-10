@@ -308,8 +308,9 @@ def _artifact_saves(save):
 
 
 async def test_done_turn_captures_once_before_done(runner, capture):
-    """008-AC11/AC13: one capture from the turn start, one row, the live event before `done`;
-    the row is written after the engine's own post-`done` answer row, without delaying `done`."""
+    """008-AC11/AC13, 008-AC1 (backend half): one capture from the turn start, one row, the
+    live event before `done`; the row is written after the engine's own post-`done` answer
+    row, without delaying `done`."""
     writes: list[str] = []
     finish = asyncio.Event()
 
@@ -345,7 +346,8 @@ async def test_done_turn_captures_once_before_done(runner, capture):
     capture.save.assert_awaited_once_with(ANY, "s1", "artifacts", "created", payload=CAPTURED)
     assert writes == ["answer", "artifacts"]
     assert [e["type"] for e in events] == ["text_delta", "artifacts", "done"]
-    assert events[1]["metadata"] == CAPTURED
+    # `held`: a `done` follows; transport only, the row keeps the bare payload.
+    assert events[1]["metadata"] == {**CAPTURED, "held": True}
 
 
 async def _yields_error(db, cancel_event, **kwargs):
@@ -363,16 +365,31 @@ async def _done_then_error(db, cancel_event, **kwargs):
     yield error_event("Request timed out: process did not exit")
 
 
-@pytest.mark.parametrize("orchestrate", [_yields_error, _raises, _done_then_error])
+async def _error_then_done(db, cancel_event, **kwargs):
+    # The CLI closes a stream error with its own `done` (orchestrator_cli).
+    yield text_event("partial")
+    yield error_event("stream broke")
+    yield done_event()
+
+
+@pytest.mark.parametrize(
+    "orchestrate", [_yields_error, _raises, _done_then_error, _error_then_done]
+)
 async def test_failed_turn_still_captures_once(runner, capture, orchestrate):
     """008-AC12: an errored or crashed turn captures what it wrote, exactly once — also when
-    the CLI yields an error after its `done`."""
+    the CLI yields an error after its `done`, or a `done` after its error."""
     events = await _run_turn(runner, orchestrate)
+    has_done = orchestrate in (_done_then_error, _error_then_done)
 
     capture.capture.assert_called_once()
     assert len(_artifact_saves(capture.save)) == 1
-    assert [e["type"] for e in events].count("artifacts") == 1
-    if orchestrate is not _done_then_error:
+    # Key set, not equality: the mock hands back CAPTURED itself, so a leak would mutate it.
+    assert set(_artifact_saves(capture.save)[0].kwargs["payload"]) == {"artifact_id", "files"}
+    live = [e for e in events if e["type"] == "artifacts"]
+    assert len(live) == 1
+    # Captured at `done` (held) or in the finally after the error, with no `done` to come.
+    assert live[0]["metadata"]["held"] is has_done
+    if not has_done:
         # The abort marker stays the last row of an aborted turn.
         assert [c.args[2] for c in capture.save.await_args_list] == ["artifacts", "turn"]
 
@@ -395,6 +412,7 @@ async def test_cancelled_turn_captures_once(runner, capture):
 
     capture.capture.assert_called_once()
     assert [e["type"] for e in events] == ["artifacts", "done"]
+    assert events[0]["metadata"]["held"] is True
 
 
 async def test_cancelled_task_skips_capture(runner, capture):
@@ -646,6 +664,49 @@ async def test_next_turn_writes_after_the_previous_tail(runner, capture):
         await asyncio.sleep(0.01)
 
     assert writes == ["answer1", "artifacts", "user2", "artifacts"]
+
+
+async def test_error_frees_the_slot_before_a_slow_capture(runner, capture):
+    """A turn ending on `error` captures in its finally: the client's queue flush, sent on
+    `error`, must start at once, yet its user row sorts after the artifacts row and the abort
+    marker; the old turn's subscriber still gets `error`, `artifacts`, then TURN_END."""
+    writes: list[str] = []
+    captured = capture.capture.return_value
+
+    def slow_capture(*args):
+        time.sleep(0.3)  # runs in a worker thread, like the real copies
+        return captured
+
+    capture.capture.side_effect = slow_capture
+
+    async def record(db, session_id, subject, *args, **kwargs):
+        writes.append(subject)
+        return True
+
+    capture.save.side_effect = record
+
+    async def turn2(db, cancel_event, **kwargs):
+        writes.append("user2")
+        yield done_event()
+
+    assert await runner.start("s1", _yields_error, {}) is True
+    sub = await runner.subscribe("s1")
+    assert sub is not None
+    snapshot, queue = sub
+    events = list(snapshot)
+    while not any(e["type"] == "error" for e in events):
+        events.append(await asyncio.wait_for(queue.get(), timeout=2))
+
+    assert await runner.start("s1", turn2, {}) is True
+    events = await _drain(events, queue)
+
+    assert [e["type"] for e in events] == ["text_delta", "error", "artifacts"]
+    assert events[-1]["metadata"]["held"] is False
+    for _ in range(200):
+        if "user2" in writes:
+            break
+        await asyncio.sleep(0.01)
+    assert writes[:3] == ["artifacts", "turn", "user2"]
 
 
 async def test_next_turn_does_not_wait_forever_on_a_stuck_tail(runner, capture):
