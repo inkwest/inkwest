@@ -3,6 +3,7 @@ import { Message, MessageContent, SessionEventContent, SessionEventTarget } from
 import { ToolCallCard } from './ToolCallCard';
 import { MarkdownContent } from './MarkdownContent';
 import { MessageAttachments } from './Attachments';
+import { ArtifactCards } from './ArtifactCards';
 import { useSettingsStore } from '@/store/settings';
 import { useSessionsStore } from '@/store/sessions';
 import { useAuthStore } from '@/store/admin';
@@ -11,6 +12,7 @@ import { cn, TEXT_SIZE, formatTimestamp, formatFullTimestamp } from '@/lib/utils
 import { TokenGlyphs } from '@/components/ui/TokenGlyphs';
 import { AlertCircle, RefreshCw, Loader2, Check, Copy, MoreHorizontal, PencilLine } from 'lucide-react';
 import { useComposerStore } from '@/store/composer';
+import { artifactIdOf } from '@/store/chat';
 import * as api from '@/services/api';
 import { engineLabel } from '@/lib/engines';
 import {
@@ -244,6 +246,18 @@ export function MessageBubble({ message, onRetry, highlighted, isLatest = true }
   // System events (e.g. connector access changes) are not chat turns: render them as a
   // centered, faded, italic note in the stream rather than a user/assistant bubble.
   if (message.role === 'system') {
+    const aid = artifactIdOf(message);
+    if (aid) {
+      const c = message.content as SessionEventContent;
+      return (
+        <ArtifactCards
+          sessionId={message.session_id}
+          artifactId={aid}
+          files={c.files ?? []}
+          share={c.link_id && c.sig ? { linkId: c.link_id, sig: c.sig } : undefined}
+        />
+      );
+    }
     return (
       <SessionEventLine
         content={message.content}

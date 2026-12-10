@@ -126,6 +126,7 @@ backend/app/
 | `tool_start` | server -> client | Tool execution starting |
 | `tool_result` | server -> client | Tool output |
 | `context_compacted` | server -> client | A compaction boundary was written (row id, timestamp, and the persisted row content) |
+| `artifacts` | server -> client | Files the turn wrote to `/workdir/artifacts/` were captured (`{artifact_id, files, held}`, each file `{name, content_type, size}`); sent before `done` (`held: true`: the client holds the card until the answer is built), or after `error` on a failed turn with no `done` to come (`held: false`); the persisted row keeps `{artifact_id, files}`. Share-link guests get it too, allowlisted to those fields plus `link_id` and `sig`, and load the files from the signed `GET /api/shared/l/{link_id}/artifacts/{artifact_id}/{name}?sig=<hex>` (HMAC per link and artifact; the share token never appears in an artifact URL). The share REST view's artifacts rows carry the same `link_id` and `sig` |
 | `done` | server -> client | Response complete (metadata carries the turn's cumulative token counts and `context_tokens`, the last model call's prompt for the context gauge, when the engine reported any (a stopped inkwest-agent turn and the no-terminal fallback carry only `stopped`); `stopped: true` if cancelled) |
 | `error` | server -> client | Error occurred |
 

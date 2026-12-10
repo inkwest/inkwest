@@ -1,5 +1,5 @@
 import { useEffect, useRef, useCallback } from 'react';
-import { useChatStore } from '@/store/chat';
+import { artifactsMessage, useChatStore } from '@/store/chat';
 import { useSessionsStore } from '@/store/sessions';
 import { ChatWebSocket } from '@/services/websocket';
 import { ChatEvent } from '@/types/events';
@@ -89,6 +89,9 @@ export function useWebSocket(sessionId: string) {
         // be replayed — transcriptForRender hides it live, and `done` drops it so the completed
         // turn isn't a duplicate.
         clearStreamingBlocks();
+        // Every turn opens with this frame and its replay re-sends the turn's own card: a
+        // held card left from a turn that ended while disconnected must not land under this one.
+        useChatStore.getState().clearPendingArtifacts();
         setIsStreaming(true);
         setResumingTurn(true);
         break;
@@ -197,6 +200,9 @@ export function useWebSocket(sessionId: string) {
           }
         }
 
+        // After the assistant message above: the card follows the reply it belongs to.
+        useChatStore.getState().flushArtifacts();
+
         clearStreamingMessage();
         clearToolResults();
         clearStreamingBlocks();
@@ -257,6 +263,13 @@ export function useWebSocket(sessionId: string) {
           });
         }
         break;
+
+      case 'artifacts': {
+        const card = artifactsMessage(event.metadata, sessionId);
+        // `held`: a `done` follows (the server knows), so wait for the assistant message.
+        if (card) useChatStore.getState().addArtifacts(card, event.metadata?.held === true);
+        break;
+      }
 
       case 'mcp_tool_ask':
         // The proxy is holding a tool call on this user's decision — stack an ask banner.

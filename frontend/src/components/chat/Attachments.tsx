@@ -2,15 +2,10 @@ import { useEffect, useState } from 'react';
 import { X, FileText } from 'lucide-react';
 import { Attachment } from '@/types/api';
 import { fetchAttachmentBlob } from '@/services/api';
+import { formatSize } from '@/lib/utils';
 
 function isImage(contentType: string): boolean {
   return contentType.startsWith('image/');
-}
-
-function formatSize(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 // ---------------------------------------------------------------------------

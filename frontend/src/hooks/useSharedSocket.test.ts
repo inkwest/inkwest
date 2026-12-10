@@ -41,12 +41,22 @@ class FakeWS {
   }
 }
 
+// Ids starting with `a` are persisted answers, the rest user lines.
 const msg = (id: string) => ({
   id,
-  role: 'user',
-  content: id,
+  role: id.startsWith('a') ? 'assistant' : 'user',
+  content: id.startsWith('a') ? [{ type: 'text', text: id }] : id,
   created_at: '2026-01-01T00:00:00Z',
 });
+
+// What the guest sees: user text, answer text, or the card's artifact id.
+function view() {
+  return useChatStore.getState().messages.map((m) => {
+    if (typeof m.content === 'string') return m.content;
+    if (Array.isArray(m.content)) return m.content.map((b) => b.text ?? '').join('');
+    return `card:${m.content.artifact_id}`;
+  });
+}
 
 function snapshot(...ids: string[]) {
   return {
@@ -249,7 +259,7 @@ describe('useSharedSocket', () => {
 
   // The post-open read races the live stream: a `done` (and the user_message before
   // it) landing while that read is in flight would be overwritten by its older
-  // transcript. The answer is persisted before `done`, so a fresh read has it.
+  // transcript, so `done` issues a fresh read.
   it('re-reads at done when a read was in flight, so the finished turn survives', async () => {
     vi.useFakeTimers();
     let resolveSlow: (v: unknown) => void = () => {};
@@ -277,7 +287,7 @@ describe('useSharedSocket', () => {
       await vi.advanceTimersByTimeAsync(1);
     });
     expect(mockGet.mock.calls.length).toBe(reads); // the re-read was issued at `done`
-    expect(useChatStore.getState().messages.map((m) => m.id)).toEqual(['u1', 'u2', 'a2']);
+    expect(view()).toEqual(['u1', 'u2', 'a2']);
     unmount();
   });
 
@@ -306,7 +316,305 @@ describe('useSharedSocket', () => {
     frame(sockets[0], { type: 'text_delta', content: 'a2' });
     frame(sockets[0], { type: 'done' }); // no read in flight now, but the flag is set
     await act(async () => void (await vi.advanceTimersByTimeAsync(1)));
-    expect(useChatStore.getState().messages.map((m) => m.id)).toEqual(['u1', 'u2', 'a2']);
+    expect(view()).toEqual(['u1', 'u2', 'a2']);
+    unmount();
+  });
+
+  const AID = 'a'.repeat(32);
+  const files = [{ name: 'r.html', content_type: 'text/html', size: 3 }];
+  const artifactsRow = (aid: string) => ({
+    id: `row-${aid}`,
+    role: 'system',
+    content: { type: 'session_event', subject: 'artifacts', action: 'created', artifact_id: aid, files },
+    created_at: '2026-01-01T00:00:00Z',
+  });
+  const cardIds = () =>
+    useChatStore
+      .getState()
+      .messages.map((m) => (m.role === 'system' ? `card:${(m.content as { artifact_id: string }).artifact_id}` : m.id));
+
+  it('008-AC19: keeps artifacts rows from the transcript, still drops other system lines', async () => {
+    vi.useFakeTimers();
+    mockGet.mockResolvedValue({
+      ...snapshot(),
+      messages: [
+        msg('u1'),
+        { ...msg('sys'), role: 'system', content: { type: 'session_event', subject: 'context' } },
+        artifactsRow(AID),
+      ],
+    });
+    const { unmount } = renderHook(() => useSharedSocket('TOK'));
+    await act(async () => void (await vi.advanceTimersByTimeAsync(1)));
+
+    expect(cardIds()).toEqual(['u1', `card:${AID}`]);
+    unmount();
+  });
+
+  it('008-AC19: a held card waits for done and lands after the answer, once', async () => {
+    vi.useFakeTimers();
+    mockGet.mockResolvedValue(snapshot('u1'));
+    const { unmount } = renderHook(() => useSharedSocket('TOK'));
+    await act(async () => void (await vi.advanceTimersByTimeAsync(1)));
+    openLast();
+    await act(async () => void (await vi.advanceTimersByTimeAsync(1)));
+
+    frame(sockets[0], { type: 'stream_resumed' });
+    frame(sockets[0], { type: 'text_delta', content: 'done it' });
+    const signed = { link_id: 'L1', sig: 'S1' };
+    const held = { type: 'artifacts', metadata: { artifact_id: AID, files, held: true, ...signed } };
+    frame(sockets[0], held);
+    frame(sockets[0], held); // a replayed buffer re-sends it
+    expect(cardIds()).toEqual(['u1']);
+
+    frame(sockets[0], { type: 'done' });
+    const s = useChatStore.getState();
+    expect(s.messages.map((m) => m.role)).toEqual(['user', 'assistant', 'system']);
+    expect(cardIds()[2]).toBe(`card:${AID}`);
+    // The card carries what builds its signed URL.
+    expect(s.messages[2].content).toMatchObject(signed);
+    expect(s.pendingArtifacts).toHaveLength(0);
+    unmount();
+  });
+
+  it('008-AC19: an unheld card (errored turn) shows at once; a later history row does not duplicate it', async () => {
+    vi.useFakeTimers();
+    mockGet.mockResolvedValueOnce(snapshot('u1'));
+    const { unmount } = renderHook(() => useSharedSocket('TOK'));
+    await act(async () => void (await vi.advanceTimersByTimeAsync(1)));
+    openLast();
+    await act(async () => void (await vi.advanceTimersByTimeAsync(1)));
+
+    frame(sockets[0], { type: 'artifacts', metadata: { artifact_id: AID, files, held: false } });
+    expect(cardIds()).toEqual(['u1', `card:${AID}`]);
+    frame(sockets[0], { type: 'artifacts', metadata: { artifact_id: AID, files, held: false } });
+    expect(cardIds()).toEqual(['u1', `card:${AID}`]);
+
+    mockGet.mockResolvedValue({ ...snapshot('u1'), messages: [msg('u1'), artifactsRow(AID)] });
+    closeLast(1006);
+    await act(async () => void (await vi.advanceTimersByTimeAsync(5000)));
+    openLast();
+    await act(async () => void (await vi.advanceTimersByTimeAsync(1)));
+    expect(cardIds()).toEqual(['u1', `card:${AID}`]);
+    unmount();
+  });
+
+  it('008-AC19: a held card whose done never came does not land under the next turn', async () => {
+    vi.useFakeTimers();
+    mockGet.mockResolvedValue(snapshot('u1'));
+    const { unmount } = renderHook(() => useSharedSocket('TOK'));
+    await act(async () => void (await vi.advanceTimersByTimeAsync(1)));
+    openLast();
+    await act(async () => void (await vi.advanceTimersByTimeAsync(1)));
+    frame(sockets[0], { type: 'stream_resumed' });
+    frame(sockets[0], { type: 'artifacts', metadata: { artifact_id: AID, files, held: true } });
+
+    closeLast(1006); // `done` lost with the socket; the row was never written
+    await act(async () => void (await vi.advanceTimersByTimeAsync(5000)));
+    openLast();
+    await act(async () => void (await vi.advanceTimersByTimeAsync(1)));
+    frame(sockets[1], { type: 'stream_resumed' }); // the next turn
+    frame(sockets[1], { type: 'text_delta', content: 'a2' });
+    frame(sockets[1], { type: 'done' });
+
+    expect(useChatStore.getState().messages.map((m) => m.role)).toEqual(['user', 'assistant']);
+    unmount();
+  });
+
+  it('008-AC19: a re-read that predates the artifacts row keeps the live card', async () => {
+    vi.useFakeTimers();
+    let resolveSlow: (v: unknown) => void = () => {};
+    mockGet
+      .mockResolvedValueOnce(snapshot('u1'))
+      .mockImplementationOnce(
+        () =>
+          new Promise((r) => {
+            resolveSlow = r;
+          })
+      )
+      // The row is written after `done`: the re-read at done still lacks it.
+      .mockResolvedValue(snapshot('u1', 'a1'));
+    const { unmount } = renderHook(() => useSharedSocket('TOK'));
+    await act(async () => void (await vi.advanceTimersByTimeAsync(1)));
+    openLast(); // slow post-open read in flight
+    frame(sockets[0], { type: 'stream_resumed' });
+    frame(sockets[0], { type: 'text_delta', content: 'a1' });
+    frame(sockets[0], { type: 'artifacts', metadata: { artifact_id: AID, files, held: true } });
+    frame(sockets[0], { type: 'done' }); // re-read issued
+    await act(async () => {
+      resolveSlow(snapshot('u1'));
+      await vi.advanceTimersByTimeAsync(1);
+    });
+
+    expect(view()).toEqual(['u1', 'a1', `card:${AID}`]);
+    unmount();
+  });
+
+  it('008-AC19: a re-read at done that predates the answer keeps answer then card, once', async () => {
+    vi.useFakeTimers();
+    let resolveSlow: (v: unknown) => void = () => {};
+    mockGet
+      .mockResolvedValueOnce(snapshot('u1'))
+      .mockImplementationOnce(
+        () =>
+          new Promise((r) => {
+            resolveSlow = r;
+          })
+      )
+      // CLI / inkwest-agent: neither the answer nor the artifacts row is written at `done`.
+      .mockResolvedValueOnce(snapshot('u1', 'u2'))
+      .mockResolvedValue({ ...snapshot('u1', 'u2', 'a2'), messages: [msg('u1'), msg('u2'), msg('a2'), artifactsRow(AID)] });
+    const { unmount } = renderHook(() => useSharedSocket('TOK'));
+    await act(async () => void (await vi.advanceTimersByTimeAsync(1)));
+    openLast(); // slow post-open read in flight
+    frame(sockets[0], { type: 'user_message', content: 'u2' });
+    frame(sockets[0], { type: 'stream_resumed' });
+    frame(sockets[0], { type: 'text_delta', content: 'a2' });
+    frame(sockets[0], { type: 'artifacts', metadata: { artifact_id: AID, files, held: true } });
+    frame(sockets[0], { type: 'done' }); // re-read issued; it lacks the answer and the row
+    await act(async () => {
+      resolveSlow(snapshot('u1'));
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    expect(view()).toEqual(['u1', 'u2', 'a2', `card:${AID}`]);
+
+    closeLast(1006); // the next read has both rows: one answer, one card
+    await act(async () => void (await vi.advanceTimersByTimeAsync(5000)));
+    openLast();
+    await act(async () => void (await vi.advanceTimersByTimeAsync(1)));
+    expect(view()).toEqual(['u1', 'u2', 'a2', `card:${AID}`]);
+    expect(useChatStore.getState().messages.map((m) => m.id).slice(0, 3)).toEqual(['u1', 'u2', 'a2']);
+    unmount();
+  });
+
+  it('008-AC19: the streamed answer stands in for the turn\'s persisted tool rounds, one read only', async () => {
+    vi.useFakeTimers();
+    let resolveSlow: (v: unknown) => void = () => {};
+    const toolRound = { id: 'r1', role: 'tool_result', content: [{ type: 'tool_result', content: 'pods' }], created_at: '' };
+    mockGet
+      .mockResolvedValueOnce(snapshot('u1'))
+      .mockImplementationOnce(
+        () =>
+          new Promise((r) => {
+            resolveSlow = r;
+          })
+      )
+      // inkwest-agent: intermediate rounds are flushed before `done`, the final one after.
+      .mockResolvedValueOnce({ ...snapshot(), messages: [msg('u1'), msg('aTool'), toolRound] })
+      .mockResolvedValue({ ...snapshot(), messages: [msg('u1'), msg('aTool'), toolRound, msg('aFinal')] });
+    const { unmount } = renderHook(() => useSharedSocket('TOK'));
+    await act(async () => void (await vi.advanceTimersByTimeAsync(1)));
+    openLast();
+    frame(sockets[0], { type: 'stream_resumed' });
+    frame(sockets[0], { type: 'text_delta', content: 'streamed' });
+    frame(sockets[0], { type: 'done' });
+    await act(async () => {
+      resolveSlow(snapshot('u1'));
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    expect(view()).toEqual(['u1', 'streamed']);
+
+    closeLast(1006);
+    await act(async () => void (await vi.advanceTimersByTimeAsync(5000)));
+    openLast();
+    await act(async () => void (await vi.advanceTimersByTimeAsync(1)));
+    expect(useChatStore.getState().messages.map((m) => m.id)).toEqual(['u1', 'aTool', 'r1', 'aFinal']);
+    unmount();
+  });
+
+  it('008-AC19: an unconfirmed live card survives one re-read, not two; a row confirms it once', async () => {
+    vi.useFakeTimers();
+    mockGet.mockResolvedValue(snapshot('u1'));
+    const { unmount } = renderHook(() => useSharedSocket('TOK'));
+    await act(async () => void (await vi.advanceTimersByTimeAsync(1)));
+    openLast();
+    await act(async () => void (await vi.advanceTimersByTimeAsync(1)));
+    const reread = async () => {
+      closeLast(1006);
+      await act(async () => void (await vi.advanceTimersByTimeAsync(5000)));
+      openLast();
+      await act(async () => void (await vi.advanceTimersByTimeAsync(1)));
+    };
+
+    frame(sockets[0], { type: 'artifacts', metadata: { artifact_id: AID, files, held: false } });
+    await reread(); // no row yet: the first read keeps the card
+    expect(cardIds()).toEqual(['u1', `card:${AID}`]);
+    await reread(); // still no row: its write failed, the card goes
+    expect(cardIds()).toEqual(['u1']);
+
+    const BID = 'b'.repeat(32);
+    frame(sockets[2], { type: 'artifacts', metadata: { artifact_id: BID, files, held: false } });
+    mockGet.mockResolvedValue({ ...snapshot('u1'), messages: [msg('u1'), artifactsRow(BID)] });
+    await reread(); // the row confirms it
+    await reread();
+    expect(cardIds()).toEqual(['u1', `card:${BID}`]);
+    unmount();
+  });
+
+  // A live answer is tied to its question: the read may stand behind it only while that
+  // question is still its last user line.
+  async function answeredTurnWithoutRead() {
+    vi.useFakeTimers();
+    mockGet.mockResolvedValue(snapshot('u1'));
+    const hook = renderHook(() => useSharedSocket('TOK'));
+    await act(async () => void (await vi.advanceTimersByTimeAsync(1)));
+    openLast();
+    await act(async () => void (await vi.advanceTimersByTimeAsync(1))); // post-open read done
+    frame(sockets[0], { type: 'user_message', content: 'u2' });
+    frame(sockets[0], { type: 'stream_resumed' });
+    frame(sockets[0], { type: 'text_delta', content: 'a2' });
+    frame(sockets[0], { type: 'done' }); // no read in flight: no re-read
+    expect(view()).toEqual(['u1', 'u2', 'a2']);
+    return hook;
+  }
+
+  async function reconnectWith(conv: unknown) {
+    mockGet.mockResolvedValue(conv);
+    closeLast(1006);
+    await act(async () => void (await vi.advanceTimersByTimeAsync(5000)));
+    openLast();
+    await act(async () => void (await vi.advanceTimersByTimeAsync(1)));
+  }
+
+  it('turns missed while away: the reconnect read wins over the stale live answer', async () => {
+    const { unmount } = await answeredTurnWithoutRead();
+    await reconnectWith(snapshot('u1', 'u2', 'a2', 'u3', 'a3'));
+    expect(view()).toEqual(['u1', 'u2', 'a2', 'u3', 'a3']);
+    unmount();
+  });
+
+  it('a turn running at reconnect does not duplicate the previous answer, even after its done', async () => {
+    const { unmount } = await answeredTurnWithoutRead();
+    await reconnectWith(snapshot('u1', 'u2', 'a2', 'u3'));
+    expect(view()).toEqual(['u1', 'u2', 'a2', 'u3']);
+    frame(sockets[1], { type: 'stream_resumed' });
+    frame(sockets[1], { type: 'text_delta', content: 'a3' });
+    frame(sockets[1], { type: 'done' });
+    expect(view()).toEqual(['u1', 'u2', 'a2', 'u3', 'a3']);
+    unmount();
+  });
+
+  it('a next question landing during the re-read at done keeps the answer and the question', async () => {
+    vi.useFakeTimers();
+    const slow: Array<(v: unknown) => void> = [];
+    const pending = () => new Promise((r) => slow.push(r));
+    mockGet
+      .mockResolvedValueOnce(snapshot('u1'))
+      .mockImplementationOnce(pending) // post-open read
+      .mockImplementationOnce(pending); // re-read at done
+    const { unmount } = renderHook(() => useSharedSocket('TOK'));
+    await act(async () => void (await vi.advanceTimersByTimeAsync(1)));
+    openLast();
+    frame(sockets[0], { type: 'user_message', content: 'u2' });
+    frame(sockets[0], { type: 'stream_resumed' });
+    frame(sockets[0], { type: 'text_delta', content: 'a2' });
+    frame(sockets[0], { type: 'done' });
+    frame(sockets[0], { type: 'user_message', content: 'u3' }); // next turn, read still out
+    await act(async () => {
+      slow[0](snapshot('u1')); // superseded
+      slow[1](snapshot('u1', 'u2')); // the answer is not persisted yet
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    expect(view()).toEqual(['u1', 'u2', 'a2', 'u3']);
     unmount();
   });
 

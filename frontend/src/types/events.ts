@@ -18,6 +18,8 @@ export interface ChatEvent {
     | 'mcp_tool_ask_resolved'
     // A compaction boundary was just committed: render the divider without a reload.
     | 'context_compacted'
+    // Files captured from /workdir/artifacts: before `done`, or after `error` on a failed turn.
+    | 'artifacts'
     // Local lifecycle frames the service synthesizes for the store:
     | 'connected'
     | 'disconnected'
@@ -31,6 +33,7 @@ export interface ChatEvent {
   tool_name?: string;
   tool_input?: Record<string, unknown>;
   is_error?: boolean;
+  // artifacts: {artifact_id, files, held}; held = a `done` follows, so the card waits for it.
   metadata?: Record<string, unknown>;
   // presence
   users?: Array<{ user_id: string; display_name: string }>;

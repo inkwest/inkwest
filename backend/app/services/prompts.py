@@ -108,6 +108,38 @@ Use markdown formatting for readability.
 """
 
 
+def _artifacts_section() -> str:
+    from app.core.config import get_settings
+    from app.services.artifacts import WORKDIR_DIR, allowed_extensions
+    from app.services.sandbox import CONTAINER_WORKDIR
+
+    settings = get_settings()
+    exts = sorted(allowed_extensions())
+    if not exts:
+        return ""  # capture keeps nothing: don't invite the agent to write there
+    example_ext = "html" if "html" in exts else exts[0]
+    mib = 1024 * 1024
+    section = (
+        "\n\n## Artifacts\n"
+        f"- Write a deliverable for the user (report, chart, table, export) directly in "
+        f"`{CONTAINER_WORKDIR}/{WORKDIR_DIR}/` (no subdirectory): it shows up as a card they "
+        "can open or download.\n"
+        "- File name: ASCII letters (no accents), digits, `.`, `_` and `-` only, not starting "
+        f"or ending with `.` or `-` before the extension (e.g. `pod-report_2.{example_ext}`); "
+        f"lowercase extension, one of: {', '.join(exts)}.\n"
+        f"- At most {settings.artifact_max_per_turn} files per turn, "
+        f"{settings.artifact_max_bytes / mib:g} MiB each, "
+        f"{settings.artifact_max_bytes_per_session / mib:g} MiB in total per conversation; "
+        "anything else is silently dropped.\n"
+    )
+    if {"html", "htm"} & set(exts):
+        section += (
+            "- HTML must be self-contained: inline CSS and JS, no external URL, nothing loaded "
+            "from the network.\n"
+        )
+    return section
+
+
 def get_system_prompt(
     cluster_name: str | None,
     namespaces: list[str] | None = None,
@@ -143,7 +175,11 @@ def get_system_prompt(
     # containing stray braces never raise. The two blanks are optional.
     prompt = template.replace("{cluster_name}", cluster_label).replace("{namespaces}", ns_str)
 
-    extra = get_settings().system_prompt_extra
+    settings = get_settings()
+    if settings.sandbox_enabled:
+        prompt += _artifacts_section()
+
+    extra = settings.system_prompt_extra
     if extra:
         prompt += f"\n\n## Additional Instructions\n{extra}\n"
 

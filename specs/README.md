@@ -10,5 +10,6 @@ phase against the DoD of the spec; reviews and tests are checked against its acc
 | [005](005-prompt-prefill-link.md) | Prompt prefill from a link | shipped | — |
 | [006](006-context-pressure.md) | Context pressure: gauge, warning, compaction | in progress | — |
 | [007](007-sandbox-broker-hardening.md) | Sandbox and LLM broker hardening | shipped | — |
+| [008](008-artifacts.md) | Artifacts: agent files previewed and downloadable | shipped | — |
 
 Status flow: `draft` → `approved` (human) → `in progress` → `shipped`.
