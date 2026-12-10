@@ -1,7 +1,11 @@
 """Unit tests for system-prompt resolution/seed helpers."""
 
+import os
+import re
+import stat
 import uuid
-from unittest.mock import AsyncMock, MagicMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -58,6 +62,83 @@ def test_get_system_prompt_falls_back_to_hardcoded() -> None:
     out = get_system_prompt("c1", None, base_prompt=None)
     assert "Inkwest" in out  # from the hardcoded SYSTEM_PROMPT
     assert SYSTEM_PROMPT.split("\n", 1)[0].split("{")[0][:20] in out
+
+
+def _artifacts_settings(extensions: str, *, sandbox: bool = True) -> SimpleNamespace:
+    return SimpleNamespace(
+        sandbox_enabled=sandbox,
+        system_prompt_extra="",
+        artifact_allowed_extensions=extensions,
+        artifact_max_per_turn=7,
+        artifact_max_bytes=3 * 1024 * 1024,
+        artifact_max_bytes_per_session=50 * 1024 * 1024,
+    )
+
+
+def _prompt(settings: SimpleNamespace) -> str:
+    with (
+        patch("app.core.config.get_settings", return_value=settings),
+        patch("app.services.artifacts.get_settings", return_value=settings),
+    ):
+        return get_system_prompt("c1", None, base_prompt="base")
+
+
+@pytest.mark.parametrize("sandbox", [True, False])
+def test_artifacts_section_follows_the_sandbox(sandbox: bool) -> None:
+    """008-AC13: the artifacts line only with a sandbox, its limits from the settings."""
+    # Case, dots and an extension capture would refuse anyway (no content type).
+    out = _prompt(_artifacts_settings("CSV, .Html,exe", sandbox=sandbox))
+    if not sandbox:
+        assert out == "base"
+        return
+    assert "directly in `/workdir/artifacts/` (no subdirectory)" in out
+    assert "ASCII letters (no accents)" in out
+    assert "lowercase extension, one of: csv, html.\n" in out
+    assert "At most 7 files per turn, 3 MiB each, 50 MiB in total per conversation" in out
+    assert "self-contained" in out
+
+
+def test_no_artifacts_section_when_nothing_is_capturable() -> None:
+    assert _prompt(_artifacts_settings("exe")) == "base"
+
+
+def _skip_reason(name: str, settings: SimpleNamespace) -> str | None:
+    from app.services.artifacts import _skip_reason as reason
+    from app.services.artifacts import allowed_extensions
+
+    st = os.stat_result((stat.S_IFREG | 0o644, 0, 0, 1, 0, 0, 10, 0, 0, 0))
+    with patch("app.services.artifacts.get_settings", return_value=settings):
+        allowed = allowed_extensions()
+    return reason(name, st, allowed, 1024)
+
+
+@pytest.mark.parametrize("extensions", ["csv,html", "csv,png", "yaml"])
+def test_artifacts_prompt_examples_pass_the_capture(extensions: str) -> None:
+    """The name rule the prompt states is the one capture enforces: its examples are kept,
+    whatever the allowlist; the HTML rule only shows when HTML can be captured."""
+    settings = _artifacts_settings(extensions)
+    out = _prompt(settings)
+    examples = re.findall(r"`([A-Za-z0-9_-][A-Za-z0-9._-]*\.[a-z]+)`", out)
+    assert examples
+    assert {name: _skip_reason(name, settings) for name in examples} == dict.fromkeys(examples)
+    assert ("self-contained" in out) is ("html" in extensions)
+
+
+@pytest.mark.parametrize(
+    ("name", "reason"),
+    [
+        ("report-.html", "unsafe_name"),
+        ("-a.csv", "unsafe_name"),
+        ("a..csv", "unsafe_name"),
+        (".x.html", "dotfile"),
+        ("a b.csv", "unsafe_name"),
+        ("synthèse.html", "unsafe_name"),
+        ("report.HTML", "extension_case"),
+    ],
+)
+def test_artifacts_prompt_rule_matches_refused_names(name: str, reason: str) -> None:
+    """Names the stated rule excludes (edge `-`/`.`, dotfile, space, accent, uppercase ext)."""
+    assert _skip_reason(name, _artifacts_settings("csv,html")) == reason
 
 
 @pytest.mark.asyncio

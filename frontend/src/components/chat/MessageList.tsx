@@ -2,6 +2,7 @@ import { Message } from '@/types/api';
 import { MessageBubble } from './MessageBubble';
 import { useSettingsStore } from '@/store/settings';
 import { cn } from '@/lib/utils';
+import { artifactIdOf } from '@/store/chat';
 
 interface Props {
   messages: Message[];
@@ -23,7 +24,9 @@ export function MessageList({ messages, highlightedId, onRetry }: Props) {
     <div className={cn(compact ? 'space-y-4' : 'space-y-6')}>
       {messages.map((message, i) => (
         <MessageBubble
-          key={message.id}
+          // Keyed by artifact id: the live card and the history row that replaces it on the
+          // next fetch differ in message id, and a remount would reload the iframe.
+          key={artifactIdOf(message) ?? message.id}
           message={message}
           // Also match a deep-link aimed at a round fused into this bubble.
           highlighted={

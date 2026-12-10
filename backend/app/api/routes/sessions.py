@@ -2,12 +2,14 @@
 Session management routes.
 """
 
+import asyncio
 import mimetypes
+import shutil
 from datetime import UTC, datetime
 from typing import Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
+from fastapi import APIRouter, Depends, File, Header, HTTPException, Query, UploadFile, status
 from fastapi.responses import Response
 from pydantic import BaseModel
 from sqlalchemy import (
@@ -53,7 +55,7 @@ from app.models.session import Session
 from app.models.session_share import SessionShare, ShareStatus
 from app.models.session_share_link import SessionShareLink
 from app.models.system_prompt import SystemPrompt
-from app.services import attachments
+from app.services import artifacts, attachments
 from app.services.model_registry import selectable_models
 from app.services.pubsub import notify
 
@@ -797,7 +799,7 @@ async def get_attachment(
     """
     await _load_owned_session(session_id, current_user, db)
     try:
-        data = attachments.read_existing(str(session_id), filename)
+        data = await asyncio.to_thread(attachments.read_existing, str(session_id), filename)
     except attachments.AttachmentError as e:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e)) from e
     return Response(
@@ -807,6 +809,34 @@ async def get_attachment(
             **attachments.SERVE_HEADERS,
             "Content-Disposition": attachments.content_disposition(filename),
         },
+    )
+
+
+@router.get("/{session_id}/artifacts/{artifact_id}/{name}")
+async def get_artifact(
+    session_id: UUID,
+    artifact_id: str,
+    name: str,
+    current_user: CurrentUser,
+    download: bool = False,
+    sec_fetch_dest: str | None = Header(default=None),
+    db: AsyncSession = Depends(get_db),
+) -> Response:
+    """Serve a captured artifact to anyone who can read the conversation.
+
+    Not gated on the sandbox flag: an artifact already captured stays readable.
+    """
+    result = await db.execute(select(Session).where(Session.id == session_id))
+    session = result.scalar_one_or_none()
+    # Delete only archives the row, and a capture still running can rewrite the files.
+    if not session or session.is_archived:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Session with ID '{session_id}' not found",
+        )
+    await check_session_access(session, current_user, db)
+    return await artifacts.artifact_response(
+        str(session_id), artifact_id, name, sec_fetch_dest, download
     )
 
 
@@ -858,11 +888,16 @@ async def delete_session(
 
     # Tear down the conversation's sandbox pair + its durable dir (hard teardown:
     # the conversation is gone, so nothing needs to resume).
+    from app.services import sandbox
+
     settings = get_settings()
     if settings.sandbox_enabled:
-        from app.services import sandbox
-
         await sandbox.teardown(str(session.id))
+    elif settings.sandbox_sessions_root:
+        # Files written while the sandbox was on (captured artifacts) outlive the flag.
+        await asyncio.to_thread(
+            shutil.rmtree, sandbox.session_dir(str(session.id)), ignore_errors=True
+        )
 
     await close_session_connections(str(session.id))
 

@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import { Attachment, ContentBlock, Message, MessageContent } from '@/types/api';
+import { ArtifactFile, Attachment, ContentBlock, Message, MessageContent } from '@/types/api';
 
 // The backend persists a turn the way the model API frames it — and how many rows
 // that takes depends on the orchestrator. The CLI path writes ONE fused assistant
@@ -54,6 +54,39 @@ export function transcriptForRender(
     : messages;
 }
 
+/** The card row of a live `artifacts` event: the same content as its history row, so both
+ * render through one path. Null when the event carries no artifact id. */
+export function artifactsMessage(
+  metadata: Record<string, unknown> | undefined,
+  sessionId: string,
+): Message | null {
+  const artifactId = metadata?.artifact_id;
+  if (typeof artifactId !== 'string') return null;
+  return {
+    id: `artifacts-${artifactId}`,
+    session_id: sessionId,
+    role: 'system',
+    content: {
+      type: 'session_event',
+      subject: 'artifacts',
+      action: 'created',
+      artifact_id: artifactId,
+      files: (metadata?.files as ArtifactFile[] | undefined) ?? [],
+      // Share page only: what builds the signed URL.
+      ...(typeof metadata?.link_id === 'string' && typeof metadata?.sig === 'string'
+        ? { link_id: metadata.link_id, sig: metadata.sig }
+        : {}),
+    },
+    created_at: new Date().toISOString(),
+  };
+}
+
+/** The artifact id of an artifacts session-event row (live card or history row), else undefined. */
+export function artifactIdOf(message: Message): string | undefined {
+  const c = message.content;
+  return typeof c === 'object' && !Array.isArray(c) && c.subject === 'artifacts' ? c.artifact_id : undefined;
+}
+
 // Normalize a message's content to a block list so consecutive turn rows can be
 // concatenated. Assistant/tool_result rows are block arrays (or a bare string for
 // a text-only round); session-event objects never reach here (they are 'system').
@@ -101,6 +134,8 @@ interface ChatState {
   resumingTurn: boolean;
   // Messages typed while a turn is streaming, sent combined once it ends.
   queuedMessages: QueuedMessage[];
+  // Live artifact cards received before the turn's `done`, appended after its assistant message.
+  pendingArtifacts: Message[];
   isConnected: boolean;
   // A dropped socket is auto-retrying (exponential backoff) — distinct from a
   // terminal disconnect so the UI can show "Reconnecting…" rather than a flat
@@ -129,6 +164,11 @@ interface ChatState {
   setIsReconnecting: (reconnecting: boolean) => void;
   setError: (error: string | null) => void;
   addMessage: (message: Message) => void;
+  // Add an artifact card now, or hold it until flushArtifacts. Skipped when a card (live or
+  // from history) with the same artifact id is already there: the event replays on resume.
+  addArtifacts: (message: Message, hold: boolean) => void;
+  flushArtifacts: () => void;
+  clearPendingArtifacts: () => void;
   // Append a peer's (the owner's) message echoed live to read-only viewers. The id is
   // client-generated (the wire frame carries no server id), so the guard only skips an
   // identical re-add, NOT a later server snapshot — that's fine because
@@ -162,6 +202,7 @@ export const useChatStore = create<ChatState>((set) => ({
   isStreaming: false,
   resumingTurn: false,
   queuedMessages: [],
+  pendingArtifacts: [],
   isConnected: false,
   isReconnecting: false,
   error: null,
@@ -266,6 +307,24 @@ export const useChatStore = create<ChatState>((set) => ({
         ? state
         : { messages: [...state.messages, message] }
     ),
+  addArtifacts: (message, hold) =>
+    set((state) => {
+      const id = artifactIdOf(message);
+      if (!id || [...state.messages, ...state.pendingArtifacts].some((m) => artifactIdOf(m) === id)) {
+        return state;
+      }
+      return hold
+        ? { pendingArtifacts: [...state.pendingArtifacts, message] }
+        : { messages: [...state.messages, message] };
+    }),
+  flushArtifacts: () =>
+    set((state) => {
+      if (state.pendingArtifacts.length === 0) return state;
+      const shown = new Set(state.messages.map(artifactIdOf));
+      const fresh = state.pendingArtifacts.filter((m) => !shown.has(artifactIdOf(m)));
+      return { messages: [...state.messages, ...fresh], pendingArtifacts: [] };
+    }),
+  clearPendingArtifacts: () => set({ pendingArtifacts: [] }),
   addPeerMessage: (message) =>
     set((state) =>
       state.messages.some((m) => m.id === message.id)
@@ -312,6 +371,7 @@ export const useChatStore = create<ChatState>((set) => ({
       isStreaming: false,
       resumingTurn: false,
       queuedMessages: [],
+      pendingArtifacts: [],
       error: null,
       presence: [],
       typingUsers: [],

@@ -11,13 +11,14 @@ the right user's tabs, where the popup and sidebar react.
 import secrets
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Response, status
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.api.dependencies import CurrentUser, get_db
 from app.api.routes.chat import close_share_link_connections, close_user_session_connections
+from app.models.message import Message
 from app.models.schemas import (
     ParticipantResponse,
     PendingInviteResponse,
@@ -33,9 +34,16 @@ from app.models.session import Session
 from app.models.session_share import SessionShare, ShareRole, ShareStatus
 from app.models.session_share_link import SessionShareLink
 from app.models.user import User
-from app.services.messages import is_compaction_boundary
+from app.services import artifacts
+from app.services.messages import ARTIFACTS_SUBJECT, is_artifacts_row, is_compaction_boundary
 from app.services.pubsub import notify
 from app.services.session_access import check_real_owner, check_session_owner
+from app.services.share_links import (
+    active_link,
+    active_link_by_id,
+    shared_artifact_fields,
+    valid_artifact_signature,
+)
 from app.services.web_push import schedule_share_invite
 
 router = APIRouter(tags=["sharing"])
@@ -457,6 +465,18 @@ async def revoke_share_link(
     await close_share_link_connections(link.token)
 
 
+def _shared_message(m: Message, link_id: UUID) -> SharedMessage:
+    content = m.content
+    if is_artifacts_row(m) and isinstance(content, dict):
+        content = {
+            "type": "session_event",
+            "subject": ARTIFACTS_SUBJECT,
+            "action": content.get("action"),
+            **shared_artifact_fields(content, link_id),
+        }
+    return SharedMessage(id=m.id, role=m.role, content=content, created_at=m.created_at)
+
+
 @router.get("/shared/{token}", response_model=SharedConversationResponse)
 async def get_shared_conversation(
     token: str,
@@ -472,12 +492,7 @@ async def get_shared_conversation(
     the investigation's findings, connector output included. Sharing a link therefore
     exposes those to anyone holding it; it is not a redacted view.
     """
-    link = await db.scalar(
-        select(SessionShareLink).where(
-            SessionShareLink.token == token,
-            SessionShareLink.is_active == True,  # noqa: E712
-        )
-    )
+    link = await active_link(db, token)
     if link is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -501,10 +516,47 @@ async def get_shared_conversation(
         # to the unauthenticated viewer. 'system' event lines are excluded too — except
         # the compaction divider, without which the shared transcript shows the assistant
         # abruptly recapping itself with nothing explaining why. Its server-only summary
-        # is stripped by the same validator as the authenticated response.
+        # is stripped by the same validator as the authenticated response. Artifact rows
+        # pass too, projected to their card fields plus their signed URL (spec 008).
         messages=[
-            SharedMessage(id=m.id, role=m.role, content=m.content, created_at=m.created_at)
+            _shared_message(m, link.id)
             for m in session.messages
-            if m.role != "system" or is_compaction_boundary(m)
+            if m.role != "system" or is_compaction_boundary(m) or is_artifacts_row(m)
         ],
+    )
+
+
+@router.get("/shared/l/{link_id}/artifacts/{artifact_id}/{name}")
+async def get_shared_artifact(
+    link_id: str,
+    artifact_id: str,
+    name: str,
+    sig: str = "",
+    download: bool = False,
+    sec_fetch_dest: str | None = Header(default=None),
+    db: AsyncSession = Depends(get_db),
+) -> Response:
+    """Serve a captured artifact to an anonymous share-page viewer, through a signed URL.
+
+    Never the share token: the artifact's script reads its own frame URL. The session
+    comes from the link, never from the URL. No row lookup: the 128-bit id only reaches
+    a viewer through the shared transcript or its live stream, which sends the card
+    before the row is written.
+    """
+    not_found = HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Artifact not found")
+    if not valid_artifact_signature(link_id, artifact_id, sig):
+        raise not_found
+    try:
+        link_uuid = UUID(link_id)
+    except ValueError:
+        raise not_found from None
+    link = await active_link_by_id(db, link_uuid)
+    if link is None:
+        raise not_found
+    archived = await db.scalar(select(Session.is_archived).where(Session.id == link.session_id))
+    # Delete only archives the row, and a capture still running can rewrite the files.
+    if archived is None or archived:
+        raise not_found
+    return await artifacts.artifact_response(
+        str(link.session_id), artifact_id, name, sec_fetch_dest, download
     )

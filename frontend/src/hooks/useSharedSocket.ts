@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
-import { useChatStore } from '@/store/chat';
+import { artifactIdOf, artifactsMessage, useChatStore } from '@/store/chat';
 import { ApiError, getSharedConversation, wsBaseUrl } from '@/services/api';
 import { jitteredBackoff, createReconnectBudget, RECONNECT_BUDGET_MS } from '@/lib/backoff';
 import { ChatEvent } from '@/types/events';
-import { SharedConversation } from '@/types/api';
+import { Message, SharedConversation } from '@/types/api';
 
 type Status = 'loading' | 'ready' | 'error' | 'revoked';
 // Liveness of the transcript once a snapshot is on screen. 'stale' is terminal —
@@ -15,6 +15,8 @@ type Connection = 'live' | 'reconnecting' | 'stale';
 const RECONNECT_DELAY = 3000;
 const RECONNECT_MAX_DELAY = 30000;
 const PING_INTERVAL = 30000;
+
+const userLines = (messages: Message[]) => messages.filter((m) => m.role === 'user').length;
 
 // Anonymous read-only viewer of a conversation via a share-link token. Reads the
 // transcript from the public REST endpoint and feeds the token-authed
@@ -39,6 +41,11 @@ export function useSharedSocket(token: string) {
     const reconnectBudget = createReconnectBudget(RECONNECT_BUDGET_MS);
     let readAbort: AbortController | null = null; // non-null while a read is in flight
     let readDirty = false;
+    // Live cards no read has seen in the list yet (their row may still be on its way).
+    const unconfirmed = new Set<string>();
+    // The last turn's streamed answer, until a read has seen it (same one-read rule), with
+    // the number of user lines on screen when it ended: its question is the last of them.
+    let liveAnswer: { id: string; questions: number } | null = null;
     const {
       resetChat,
       setMessages,
@@ -51,6 +58,9 @@ export function useSharedSocket(token: string) {
       setIsStreaming,
       addMessage,
       addPeerMessage,
+      addArtifacts,
+      flushArtifacts,
+      clearPendingArtifacts,
     } = useChatStore.getState();
 
     resetChat();
@@ -67,6 +77,8 @@ export function useSharedSocket(token: string) {
       switch (event.type) {
         case 'stream_resumed':
           clearStreamingBlocks();
+          // The replay re-sends this turn's card: a held one from a turn that ended unseen goes.
+          clearPendingArtifacts();
           setIsStreaming(true);
           break;
         case 'text_delta':
@@ -87,6 +99,8 @@ export function useSharedSocket(token: string) {
         case 'done': {
           const blocks = useChatStore.getState().streamingBlocks;
           const wasStopped = !!event.metadata?.stopped;
+          liveAnswer = null;
+          const answer = { id: crypto.randomUUID(), questions: userLines(useChatStore.getState().messages) };
           if (blocks.length > 0) {
             const content = blocks.map((b) =>
               b.type === 'text'
@@ -98,29 +112,43 @@ export function useSharedSocket(token: string) {
             if (wasStopped) {
               content.push({ type: 'text', text: '\n\n---\n*Response interrupted by user.*' });
             }
+            liveAnswer = answer;
             addMessage({
-              id: crypto.randomUUID(),
+              id: answer.id,
               session_id: '',
               role: 'assistant',
               content,
               created_at: new Date().toISOString(),
             });
           } else if (wasStopped) {
+            liveAnswer = answer;
             addMessage({
-              id: crypto.randomUUID(),
+              id: answer.id,
               session_id: '',
               role: 'assistant',
               content: [{ type: 'text', text: '*Response interrupted by user.*' }],
               created_at: new Date().toISOString(),
             });
           }
+          // After the assistant message above: the card follows the reply it belongs to.
+          flushArtifacts();
           clearStreamingState();
           // A read issued before this turn ended answers with a transcript that predates
-          // it (and any user_message it clobbered): supersede it. Every engine persists
-          // the answer before emitting `done`, so the fresh read includes it.
+          // it (and any user_message it clobbered): supersede it. The CLI and inkwest-agent
+          // persist the answer only after `done`, so this read may still lack it: loadSnapshot
+          // keeps the streamed one for that read.
           if (readAbort || readDirty) {
             readDirty = false;
             void loadSnapshot();
+          }
+          break;
+        }
+        case 'artifacts': {
+          const card = artifactsMessage(event.metadata, '');
+          // `held`: a `done` follows, so the card waits for the assistant message.
+          if (card) {
+            unconfirmed.add(artifactIdOf(card)!);
+            addArtifacts(card, event.metadata?.held === true);
           }
           break;
         }
@@ -178,8 +206,36 @@ export function useSharedSocket(token: string) {
         const conv = await getSharedConversation(token, ctrl.signal);
         if (cancelled || ctrl.signal.aborted) return 'failed';
         setMeta({ title: conv.title, owner_display_name: conv.owner_display_name });
-        // Strip 'system' lines defensively (the API already excludes them).
-        setMessages(conv.messages.filter((m) => m.role !== 'system'));
+        // Strip 'system' lines defensively, artifact cards excepted.
+        const fetched = conv.messages.filter((m) => m.role !== 'system' || artifactIdOf(m));
+        // The artifacts row is written after `done`, so the first read after a live card may
+        // lack it: that read keeps the card. Still missing at the next one, the row failed
+        // (its snapshot is gone) and the card goes rather than drift under later turns.
+        const known = new Set(fetched.map(artifactIdOf));
+        const shown = useChatStore.getState().messages;
+        const live = shown.filter((m) => {
+          const id = artifactIdOf(m);
+          return id !== undefined && !known.has(id) && unconfirmed.has(id);
+        });
+        for (const m of shown) unconfirmed.delete(artifactIdOf(m) ?? '');
+        // Same for the answer: until a read has seen it, the streamed answer stands in for
+        // the rows after its question (none yet, or only its persisted tool rounds), and the
+        // peer lines sent after it stay. Only while that question is still the read's last
+        // user line: a later question was persisted after the answer, so the read has it.
+        const at = liveAnswer ? shown.findIndex((m) => m.id === liveAnswer?.id) : -1;
+        let messages = [...fetched, ...live];
+        if (at >= 0 && userLines(fetched) === liveAnswer?.questions) {
+          const cut = fetched.map((m) => m.role).lastIndexOf('user') + 1;
+          messages = [
+            ...fetched.slice(0, cut),
+            shown[at],
+            ...fetched.slice(cut).filter((m) => artifactIdOf(m)),
+            ...live,
+            ...shown.slice(at + 1).filter((m) => m.role === 'user'),
+          ];
+        }
+        liveAnswer = null;
+        setMessages(messages);
         setStatus('ready');
         return 'ok';
       } catch (e) {

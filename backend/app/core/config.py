@@ -303,6 +303,15 @@ class Settings(BaseSettings):
         "csv,tsv,toml,ini,conf,xml,html,sh,py,js,ts,go,sql"
     )
 
+    # Artifacts: files the agent writes into /workdir/artifacts/ during a turn, snapshotted
+    # at turn end and served back. Extensions outside the fixed content-type map are ignored.
+    artifact_max_bytes: int = 10 * 1024 * 1024  # 10 MiB per file
+    artifact_max_per_turn: int = 20
+    artifact_max_bytes_per_session: int = 200 * 1024 * 1024  # snapshots kept per conversation
+    artifact_allowed_extensions: str = (
+        "html,htm,svg,png,jpg,jpeg,gif,webp,pdf,csv,tsv,json,md,txt,log,yaml,yml,xml"
+    )
+
     # Per-user preferences + personal skills quotas. Soft caps, server-
     # enforced: they bound the agent's per-turn context (every active personal skill
     # is materialized into the sandbox) and host storage. Tunable per deployment.
@@ -411,6 +420,13 @@ class Settings(BaseSettings):
             if engine:
                 seen.setdefault(engine, None)
         return list(seen)
+
+    @property
+    def cors_origins_list(self) -> list[str]:
+        """Origins CORS trusts: the CSV override, else the frontend URL."""
+        if self.cors_origins:
+            return [o.strip() for o in self.cors_origins.split(",") if o.strip()]
+        return [self.frontend_url]
 
     @property
     def push_enabled(self) -> bool:

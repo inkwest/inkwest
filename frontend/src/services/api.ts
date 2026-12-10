@@ -280,6 +280,27 @@ export async function deleteAttachment(sessionId: string, filename: string): Pro
   });
 }
 
+// Loaded by the browser itself (iframe, img, link), never fetched: the server serves inline
+// only on Sec-Fetch-Dest iframe/image, and the frame must carry the artifact's own CSP.
+export function artifactUrl(sessionId: string, artifactId: string, name: string, download = false): string {
+  const url = `${API_URL}/api/sessions/${sessionId}/artifacts/${artifactId}/${encodeURIComponent(name)}`;
+  return download ? `${url}?download=1` : url;
+}
+
+// Share page: signed per artifact, never the share token (the artifact's script reads its URL).
+export function sharedArtifactUrl(
+  linkId: string,
+  sig: string,
+  artifactId: string,
+  name: string,
+  download = false,
+): string {
+  const url =
+    `${API_URL}/api/shared/l/${encodeURIComponent(linkId)}/artifacts/${artifactId}/` +
+    `${encodeURIComponent(name)}?sig=${encodeURIComponent(sig)}`;
+  return download ? `${url}&download=1` : url;
+}
+
 // Fetch an attachment's bytes with auth (an <img src> can't carry the session
 // cookie cross-origin), so callers turn the blob into an object URL for thumbnails.
 export async function fetchAttachmentBlob(sessionId: string, filename: string): Promise<Blob> {

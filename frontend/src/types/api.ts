@@ -227,6 +227,13 @@ export interface SessionEventTarget {
   reason?: string;
 }
 
+// One file the agent wrote into /workdir/artifacts during a turn (spec 008).
+export interface ArtifactFile {
+  name: string;
+  content_type: string;
+  size: number;
+}
+
 // Generic session activity event (connector grant/revoke/renew, MCP connect/disconnect,
 // model change, …), rendered inline as a faded note. `subject` + `action` drive the
 // wording; `targets` carries the structured detail.
@@ -235,6 +242,12 @@ export interface SessionEventContent {
   subject: string;
   action: string;
   targets?: SessionEventTarget[];
+  /** Artifact snapshot of a turn (subject 'artifacts'): its id and the captured files. */
+  artifact_id?: string;
+  files?: ArtifactFile[];
+  /** Share page only: the link id and signature that build the artifact's signed URL. */
+  link_id?: string;
+  sig?: string;
   // No `summary` here on purpose: the compaction boundary carries one server-side, and the
   // API strips it before the row is serialized (schemas.strip_boundary_summary).
 }

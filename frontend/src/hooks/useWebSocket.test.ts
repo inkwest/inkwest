@@ -527,3 +527,174 @@ describe('done-event token accounting', () => {
     expect(useChatStore.getState().messages).toHaveLength(1);
   });
 });
+
+describe('useWebSocket artifacts', () => {
+  const AID = 'a'.repeat(32);
+  const files = [{ name: 'report.html', content_type: 'text/html; charset=utf-8', size: 10 }];
+  // held: a `done` follows (captured at done); unheld: captured in the finally after an error.
+  const artifactsFrame = { type: 'artifacts', metadata: { artifact_id: AID, files, held: true } };
+  const unheldFrame = { type: 'artifacts', metadata: { artifact_id: AID, files, held: false } };
+  const roles = () => useChatStore.getState().messages.map((m) => m.role);
+  const emit = (...frames: unknown[]) =>
+    act(() => {
+      const ws = MockWS.instances[MockWS.instances.length - 1];
+      for (const f of frames) ws.emit(f);
+    });
+  const cards = () =>
+    useChatStore
+      .getState()
+      .messages.filter((m) => typeof m.content === 'object' && !Array.isArray(m.content) && m.content.subject === 'artifacts');
+
+  beforeEach(() => {
+    MockWS.instances.length = 0;
+    useChatStore.getState().resetChat();
+  });
+
+  it('008-AC3, 008-AC1 (UI half): text_delta -> artifacts -> done puts one card after the assistant reply', () => {
+    renderHook(() => useWebSocket('session-1'));
+    emit({ type: 'text_delta', content: 'Report written.' }, artifactsFrame);
+
+    // Held: the reply it belongs to does not exist yet.
+    expect(cards()).toHaveLength(0);
+
+    emit({ type: 'done', metadata: {} });
+
+    const rows = useChatStore.getState().messages;
+    expect(rows.map((m) => m.role)).toEqual(['assistant', 'system']);
+    expect(rows[1].session_id).toBe('session-1');
+    expect(rows[1].content).toEqual({
+      type: 'session_event',
+      subject: 'artifacts',
+      action: 'created',
+      artifact_id: AID,
+      files,
+    });
+    expect(useChatStore.getState().pendingArtifacts).toHaveLength(0);
+  });
+
+  it('008-AC3: a tool-only turn seen by a peer (no isStreaming) still holds the card until done', () => {
+    renderHook(() => useWebSocket('session-1'));
+    emit(
+      { type: 'tool_start', tool_name: 'bash', tool_input: {} },
+      { type: 'tool_result', tool_name: 'bash', content: 'ok' },
+      artifactsFrame,
+      { type: 'done', metadata: {} },
+    );
+    expect(useChatStore.getState().messages.map((m) => m.role)).toEqual(['assistant', 'system']);
+  });
+
+  it('008-AC12/AC3: error -> artifacts(held:false) adds the card at once', () => {
+    renderHook(() => useWebSocket('session-1'));
+    emit({ type: 'text_delta', content: 'partial' }, { type: 'error', content: 'boom' }, unheldFrame);
+    expect(cards()).toHaveLength(1);
+    expect(useChatStore.getState().pendingArtifacts).toHaveLength(0);
+  });
+
+  it('error -> artifacts(held:false) adds the card at once even when a queued message opened the next turn', () => {
+    useChatStore.getState().enqueueMessage('next question');
+    renderHook(() => useWebSocket('session-1'));
+    emit({ type: 'text_delta', content: 'partial' }, { type: 'error', content: 'boom' });
+    expect(useChatStore.getState().isStreaming).toBe(true); // the flushed queue started a turn
+
+    emit(unheldFrame);
+
+    expect(roles()).toEqual(['user', 'system']);
+  });
+
+  it('008-AC3: CLI error -> artifacts(held:true) -> done puts the card under the reply', () => {
+    renderHook(() => useWebSocket('session-1'));
+    emit(
+      { type: 'stream_resumed' },
+      { type: 'text_delta', content: 'partial' },
+      { type: 'error', content: 'stream broke' },
+      artifactsFrame,
+      { type: 'done', metadata: {} },
+    );
+    expect(roles()).toEqual(['assistant', 'system']);
+  });
+
+  it('008-AC3: a "busy" error mid-turn does not release a held card early', () => {
+    renderHook(() => useWebSocket('session-1'));
+    emit(
+      { type: 'text_delta', content: 'report' },
+      // A second tab's rejected send, while this turn runs.
+      { type: 'error', content: 'A response is already in progress' },
+      artifactsFrame,
+      { type: 'done', metadata: {} },
+    );
+    expect(roles()).toEqual(['assistant', 'system']);
+  });
+
+  it('a held card of a turn that ended while disconnected does not land under the next turn', () => {
+    renderHook(() => useWebSocket('session-1'));
+    emit(
+      { type: 'stream_resumed' },
+      { type: 'text_delta', content: 'A' },
+      artifactsFrame,
+      { type: 'disconnected' },
+      { type: 'connected' },
+      // Turn A finished during the outage; turn B opens on this socket.
+      { type: 'stream_resumed' },
+      { type: 'text_delta', content: 'B' },
+      { type: 'done', metadata: {} },
+    );
+    expect(roles()).toEqual(['assistant']);
+    expect(useChatStore.getState().pendingArtifacts).toHaveLength(0);
+  });
+
+  it('a resumed turn replaying its artifacts event yields one card', () => {
+    renderHook(() => useWebSocket('session-1'));
+    emit({ type: 'text_delta', content: 'a' }, artifactsFrame);
+    // Reconnect into the still-running turn: the server replays its buffer.
+    emit({ type: 'stream_resumed' }, { type: 'text_delta', content: 'a' }, artifactsFrame, artifactsFrame);
+    emit({ type: 'done', metadata: {} });
+    expect(cards()).toHaveLength(1);
+  });
+
+  it('008-AC2: a history reload carrying the row does not duplicate the live card', () => {
+    renderHook(() => useWebSocket('session-1'));
+    emit({ type: 'text_delta', content: 'done' }, artifactsFrame, { type: 'done', metadata: {} });
+    const historyRow: Message = {
+      id: 'db-row-1',
+      session_id: 'session-1',
+      role: 'system',
+      content: { type: 'session_event', subject: 'artifacts', action: 'created', artifact_id: AID, files },
+      created_at: '2026-12-10T10:00:01Z',
+    };
+
+    act(() => {
+      useChatStore.getState().applyServerMessages([
+        { id: 'db-a', session_id: 'session-1', role: 'assistant', content: 'done', created_at: '2026-12-10T10:00:00Z' },
+        historyRow,
+      ]);
+    });
+    expect(cards().map((m) => m.id)).toEqual(['db-row-1']);
+
+    // A replayed live event after the reload is skipped against the history row.
+    emit(artifactsFrame, { type: 'done', metadata: {} });
+    expect(cards()).toHaveLength(1);
+  });
+
+  it('a held card whose history row loaded meanwhile is not added again at done', () => {
+    renderHook(() => useWebSocket('session-1'));
+    emit({ type: 'text_delta', content: 'x' }, artifactsFrame);
+    // The previous turn's done was missed (socket drop); a history fetch brings the row.
+    act(() => {
+      useChatStore.setState({
+        messages: [
+          {
+            id: 'db-row-1',
+            session_id: 'session-1',
+            role: 'system',
+            content: { type: 'session_event', subject: 'artifacts', action: 'created', artifact_id: AID, files },
+            created_at: '2026-12-10T10:00:01Z',
+          },
+        ],
+      });
+    });
+
+    emit({ type: 'text_delta', content: 'y' }, { type: 'done', metadata: {} });
+
+    expect(cards().map((m) => m.id)).toEqual(['db-row-1']);
+  });
+});

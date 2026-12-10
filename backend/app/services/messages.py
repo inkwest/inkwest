@@ -46,6 +46,37 @@ def is_compaction_boundary(msg: Message) -> bool:
     return isinstance(summary, str) and bool(summary.strip())
 
 
+ARTIFACTS_SUBJECT = "artifacts"
+_ARTIFACT_FILE_FIELDS = ("name", "content_type", "size")
+
+
+def is_artifacts_row(msg: Message) -> bool:
+    """Whether a row is the ``artifacts`` session event of a turn (spec 008)."""
+    content = msg.content
+    return (
+        msg.role == "system"
+        and isinstance(content, dict)
+        and content.get("type") == "session_event"
+        and content.get("subject") == ARTIFACTS_SUBJECT
+    )
+
+
+def artifacts_public_view(data: dict[str, Any]) -> dict[str, Any]:
+    """``{artifact_id, files}`` of an artifacts row or event, each file reduced to its known fields.
+
+    Allowlist for the anonymous share view: a field added to the row later stays private.
+    """
+    files = data.get("files")
+    return {
+        "artifact_id": data.get("artifact_id"),
+        "files": [
+            {k: f.get(k) for k in _ARTIFACT_FILE_FIELDS}
+            for f in (files if isinstance(files, list) else [])
+            if isinstance(f, dict)
+        ],
+    }
+
+
 def last_boundary_index(rows: list[Message]) -> int | None:
     """Index of the last compaction boundary in a chronological row list, or None."""
     return max((i for i, msg in enumerate(rows) if is_compaction_boundary(msg)), default=None)
@@ -258,7 +289,8 @@ async def save_session_event(
     subject: str,
     action: str,
     targets: list[dict[str, Any]] | None = None,
-) -> None:
+    payload: dict[str, Any] | None = None,
+) -> bool:
     """Record a session activity event as a fully-structured 'system' message.
 
     Stores subject-agnostic, machine-readable data — ``{type, subject, action, targets}``
@@ -269,19 +301,24 @@ async def save_session_event(
 
     Surfaced inline in the conversation as a faded note. Excluded from the model's
     context (see :func:`get_session_messages`). Best-effort — a failure here must never
-    break the change it accompanies.
+    break the change it accompanies. Returns whether the row was written.
     """
     try:
         # Own session: a failed write's rollback must not expire the caller's loaded rows.
         async with AsyncSession(db.bind, expire_on_commit=False) as own:
             await save_message(
-                own, session_id, "system", session_event_content(subject, action, targets)
+                own,
+                session_id,
+                "system",
+                session_event_content(subject, action, targets, payload),
             )
     except Exception:  # noqa: BLE001 — the conversation note is non-critical
         logger.warning(
             "session_event_persist_failed",
             extra={"subject": subject, "action": action, "session_id": str(session_id)},
         )
+        return False
+    return True
 
 
 # Shown on turns that never produced a reply — killed mid-flight by a server

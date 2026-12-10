@@ -35,6 +35,7 @@ EventType = Literal[
     "mcp_auth_required",  # An enabled OAuth2 MCP server has no active grant (reconnect)
     # Context events
     "context_compacted",  # A compaction boundary was just written (live divider)
+    "artifacts",  # Files the turn wrote to /workdir/artifacts were captured (live card)
 ]
 
 
