@@ -1,6 +1,6 @@
 # 008 — Artifacts: files the agent produces, previewed and downloadable
 
-**Status**: in progress
+**Status**: shipped
 **Requested by**: Damien Degois
 **Date**: 2026-12-09
 
@@ -105,10 +105,10 @@ second site on `localhost`, artifact served with the AC5 headers inside
 
 ## Acceptance criteria
 
-- [ ] **AC1** Given the sandbox is on, when a turn (claude-cli, opencode or inkwest-agent) writes
+- [x] **AC1** Given the sandbox is on, when a turn (claude-cli, opencode or inkwest-agent) writes
   `/workdir/artifacts/report.html`, then after the turn the transcript shows an artifact card
   for `report.html` after the agent's reply, and the HTML renders in the card's iframe.
-- [ ] **AC2** The card from AC1 is still there after a page reload, for the owner and for an
+- [x] **AC2** The card from AC1 is still there after a page reload, for the owner and for an
   accepted participant.
 - [x] **AC3** A participant watching the turn live sees the card appear without reloading.
 - [x] **AC4** Given turn N captured `report.html` and turn N+1 rewrites it, then turn N+1 gets
