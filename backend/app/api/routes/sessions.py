@@ -10,7 +10,7 @@ from typing import Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, File, Header, HTTPException, Query, UploadFile, status
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import Response
 from pydantic import BaseModel
 from sqlalchemy import (
     ColumnElement,
@@ -835,15 +835,9 @@ async def get_artifact(
             detail=f"Session with ID '{session_id}' not found",
         )
     await check_session_access(session, current_user, db)
-    try:
-        f, size, content_type = await asyncio.to_thread(
-            artifacts.open_snapshot, str(session_id), artifact_id, name
-        )
-    except artifacts.ArtifactError as e:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e)) from e
-    headers = artifacts.serve_headers(name, sec_fetch_dest, download)
-    headers["Content-Length"] = str(size)
-    return StreamingResponse(artifacts.stream(f), media_type=content_type, headers=headers)
+    return await artifacts.artifact_response(
+        str(session_id), artifact_id, name, sec_fetch_dest, download
+    )
 
 
 @router.delete("/{session_id}", status_code=status.HTTP_204_NO_CONTENT)

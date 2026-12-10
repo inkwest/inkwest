@@ -32,7 +32,7 @@ from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import exists, select
 
 from app.core import metrics
 from app.core.config import get_settings
@@ -40,7 +40,7 @@ from app.core.database import async_session_maker
 from app.models.message import Message
 from app.services import artifacts, sandbox
 from app.services.events import ChatEvent, error_event
-from app.services.messages import save_session_event
+from app.services.messages import ARTIFACTS_SUBJECT, save_session_event
 
 logger = logging.getLogger(__name__)
 
@@ -106,19 +106,19 @@ async def _persist_abort_marker(session_id: str, reason: str | None) -> None:
 
 async def _artifacts_row_exists(session_id: str, artifact_id: str) -> bool:
     """Whether the session holds the ``artifacts`` row of ``artifact_id``, read afresh."""
-    # ponytail: scans the session's system rows in Python; only on a failed write.
     async with async_session_maker() as db:
-        contents = await db.scalars(
-            select(Message.content).where(
-                Message.session_id == uuid.UUID(session_id), Message.role == "system"
+        found = await db.scalar(
+            select(
+                exists().where(
+                    Message.session_id == uuid.UUID(session_id),
+                    Message.role == "system",
+                    Message.content["type"].as_string() == "session_event",
+                    Message.content["subject"].as_string() == ARTIFACTS_SUBJECT,
+                    Message.content["artifact_id"].as_string() == artifact_id,
+                )
             )
         )
-        return any(
-            isinstance(c, dict)
-            and c.get("subject") == "artifacts"
-            and c.get("artifact_id") == artifact_id
-            for c in contents
-        )
+        return bool(found)
 
 
 async def _record_artifacts(session_id: str, captured: dict[str, Any]) -> None:
@@ -129,7 +129,9 @@ async def _record_artifacts(session_id: str, captured: dict[str, Any]) -> None:
     artifact_id = captured["artifact_id"]
     try:
         async with async_session_maker() as db:
-            if await save_session_event(db, session_id, "artifacts", "created", payload=captured):
+            if await save_session_event(
+                db, session_id, ARTIFACTS_SUBJECT, "created", payload=captured
+            ):
                 return
         # The commit can land and its ack be lost: dropping the files would orphan the row.
         if await _artifacts_row_exists(session_id, artifact_id):

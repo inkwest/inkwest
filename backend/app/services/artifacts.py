@@ -3,7 +3,7 @@
 At turn end, new or modified files are snapshotted into a backend-only directory,
 ``<session_dir>/artifacts/<artifact_id>/<name>``, outside every bind mount: the sandbox can
 rewrite or swap anything in the workdir, and each turn's snapshot must stay as captured.
-No HTTP or database here.
+No database here; ``artifact_response`` is the one HTTP response both artifact routes return.
 """
 
 import asyncio
@@ -16,6 +16,9 @@ import uuid
 from collections import Counter
 from collections.abc import AsyncIterator
 from typing import Any, BinaryIO
+
+from fastapi import HTTPException, status
+from fastapi.responses import Response, StreamingResponse
 
 from app.core.config import get_settings
 from app.core.logging import get_logger
@@ -287,6 +290,21 @@ def open_snapshot(session_id: str, artifact_id: str, name: str) -> tuple[BinaryI
         os.close(fd)
         raise ArtifactError("Artifact not found")
     return os.fdopen(fd, "rb", buffering=0), st.st_size, CONTENT_TYPES[_ext(name)]
+
+
+async def artifact_response(
+    session_id: str, artifact_id: str, name: str, sec_fetch_dest: str | None, download: bool
+) -> Response:
+    """Stream one captured artifact with its isolation headers, or 404 (both artifact routes)."""
+    try:
+        f, size, content_type = await asyncio.to_thread(
+            open_snapshot, session_id, artifact_id, name
+        )
+    except ArtifactError as e:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e)) from e
+    headers = serve_headers(name, sec_fetch_dest, download)
+    headers["Content-Length"] = str(size)
+    return StreamingResponse(stream(f), media_type=content_type, headers=headers)
 
 
 async def stream(f: BinaryIO) -> AsyncIterator[bytes]:

@@ -159,9 +159,10 @@ second site on `localhost`, artifact served with the AC5 headers inside
   name check is not served, a FIFO fails at once instead of blocking a worker, and a file over
   `attachment_max_bytes` answers 404. (Found by the phase 1 review: the old check-then-open served
   a backend secret through a swapped symlink.)
-- [ ] **AC19** A share-link viewer sees the artifact cards of the shared conversation through a
-  token-scoped route carrying the AC5 headers and the AC7 disposition rule; a revoked or unknown
-  token answers 404.
+- [x] **AC19** A share-link viewer sees the artifact cards of the shared conversation through a
+  per-artifact signed URL (share link id + artifact id, HMAC, never the share token) carrying the
+  AC5 headers and the AC7 disposition rule; a revoked or unknown link, a bad signature or an
+  archived conversation answers 404, and no artifact URL the server emits contains the token.
 - [x] **AC20** The app page CSP (`main.py` security middleware) keeps `frame-src` at `'self'`
   or narrower (today inherited from `default-src 'self'`); a test fails if either widens.
 
@@ -246,6 +247,11 @@ None.
   the library; the 10 MiB cap leaves room.
 - Phase 1 is its own MR, merged first (answer of 2026-12-09): it closes a hole that exists today.
 - Share page artifacts ship in the first release (answer of 2026-12-09).
+- Share-page artifact URLs are signed per artifact, not token-scoped (answer of 2026-12-10): an
+  artifact's script can read its own frame URL (measured, Firefox and Chromium) and, through the
+  accepted WebRTC leak, would carry the share token out, i.e. read access to the whole
+  conversation and its later turns. A signed URL only grants the artifact it names, which the
+  script already holds.
 - Artifact `frame-ancestors` adds the CORS-trusted frontend origins (`frontend_url` /
   `cors_origins`): the dev SPA on :3000 frames the API on :8000; same origin in prod, so no
   change there. Browsers ignore `X-Frame-Options` when `frame-ancestors` is present.

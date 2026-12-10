@@ -22,7 +22,7 @@ from structlog.testing import capture_logs
 
 from app.core.config import get_settings
 from app.main import install_security_headers
-from app.services import artifacts, attachments, sandbox
+from app.services import artifacts, attachments, sandbox, share_links
 
 NGINX_CONF = Path(__file__).resolve().parents[2] / "frontend" / "nginx.conf"
 
@@ -968,6 +968,269 @@ async def test_attachment_headers_survive_the_app_middleware(
     assert (
         got.headers["content-security-policy"]
         == attachments.SERVE_HEADERS["Content-Security-Policy"]
+    )
+
+
+# ---------------------------------------------------------------------------
+# Share-link route (008-AC19)
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+async def anon_client(mock_db: AsyncMock) -> AsyncIterator[AsyncClient]:
+    """The full app with OIDC on and no session cookie: only the share token authenticates."""
+    from app.api.dependencies import get_db
+    from app.main import app
+
+    previous = dict(app.dependency_overrides)
+    app.dependency_overrides[get_db] = lambda: mock_db
+    try:
+        with patch("app.api.dependencies.get_settings", return_value=MagicMock(oidc_enabled=True)):
+            transport = ASGITransport(app=app)  # type: ignore[arg-type]
+            async with AsyncClient(transport=transport, base_url="http://test") as client:
+                yield client
+    finally:
+        app.dependency_overrides.clear()
+        app.dependency_overrides.update(previous)
+
+
+LINK_ID = uuid.UUID("0f0f0f0f-0000-4000-8000-000000000001")
+
+
+def _link_for(
+    mock_db: AsyncMock, session_id: uuid.UUID | None, archived: bool | None = False
+) -> None:
+    """mock_db.scalar answers the link lookup, then the session's is_archived."""
+    link = None if session_id is None else MagicMock(id=LINK_ID, session_id=session_id)
+    mock_db.scalar = AsyncMock(side_effect=[link, archived])
+
+
+def _signed(aid: str, name: str, link_id: uuid.UUID = LINK_ID, query: str = "") -> str:
+    sig = share_links.artifact_signature(link_id, aid)
+    return f"/api/shared/l/{link_id}/artifacts/{aid}/{name}?sig={sig}{query}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("name", "data", "ctype"),
+    [
+        ("r.html", b"<script>1</script>", "text/html; charset=utf-8"),
+        ("shot.png", PNG_BYTES, "image/png"),
+    ],
+)
+async def test_shared_route_header_set_without_cookie(
+    anon_client: AsyncClient,
+    mock_db: AsyncMock,
+    mock_session_obj: MagicMock,
+    dev_origin: None,
+    workdir_root: Path,
+    name: str,
+    data: bytes,
+    ctype: str,
+) -> None:
+    """008-AC19: a cookie-less viewer with the signed URL gets the full AC5 header set."""
+    aid = _captured(workdir_root, mock_session_obj, name, data)
+    _link_for(mock_db, mock_session_obj.id)
+
+    got = await anon_client.get(_signed(aid, name), headers={"Sec-Fetch-Dest": "iframe"})
+
+    assert got.status_code == 200
+    assert got.content == data
+    assert got.headers["content-type"] == ctype
+    assert got.headers["content-length"] == str(len(data))
+    assert got.headers["content-security-policy"] == EXPECTED_CSP
+    assert got.headers["x-frame-options"] == "SAMEORIGIN"
+    assert got.headers["x-content-type-options"] == "nosniff"
+    assert got.headers["cache-control"] == "no-store"
+    assert got.headers["content-disposition"] == f'inline; filename="{name}"'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("dest", "query", "kind"),
+    [
+        ("iframe", "", "inline"),
+        ("image", "", "inline"),
+        ("document", "", "attachment"),
+        (None, "", "attachment"),
+        ("iframe", "&download=1", "attachment"),
+    ],
+)
+async def test_shared_route_disposition(
+    anon_client: AsyncClient,
+    mock_db: AsyncMock,
+    mock_session_obj: MagicMock,
+    workdir_root: Path,
+    dest: str | None,
+    query: str,
+    kind: str,
+) -> None:
+    """008-AC19 (AC7 rule): disposition per Sec-Fetch-Dest and download=1."""
+    aid = _captured(workdir_root, mock_session_obj, "r.html", b"<p>x</p>")
+    _link_for(mock_db, mock_session_obj.id)
+    headers = {"Sec-Fetch-Dest": dest} if dest else {}
+
+    got = await anon_client.get(_signed(aid, "r.html", query=query), headers=headers)
+
+    assert got.status_code == 200
+    assert got.headers["content-disposition"] == f'{kind}; filename="r.html"'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    [
+        "no_sig",
+        "bad_sig",
+        "other_artifact_sig",
+        "other_link_sig",
+        "uppercase_sig",
+        "non_uuid_link_valid_sig",
+    ],
+)
+async def test_shared_route_404_for_bad_signatures(
+    anon_client: AsyncClient,
+    mock_db: AsyncMock,
+    mock_session_obj: MagicMock,
+    workdir_root: Path,
+    case: str,
+) -> None:
+    """008-AC19: a missing or foreign signature answers like an unknown artifact."""
+    aid = _captured(workdir_root, mock_session_obj, "a.txt", b"hello")
+    _link_for(mock_db, mock_session_obj.id)
+    other_link = uuid.UUID("0f0f0f0f-0000-4000-8000-000000000002")
+    url = {
+        "no_sig": f"/api/shared/l/{LINK_ID}/artifacts/{aid}/a.txt",
+        "bad_sig": f"/api/shared/l/{LINK_ID}/artifacts/{aid}/a.txt?sig={'0' * 64}",
+        # A valid signature of another artifact of the same link.
+        "other_artifact_sig": _signed("b" * 32, "a.txt").replace("b" * 32, aid),
+        # The first link's signature presented under another link id.
+        "other_link_sig": _signed(aid, "a.txt").replace(str(LINK_ID), str(other_link)),
+        "uppercase_sig": f"/api/shared/l/{LINK_ID}/artifacts/{aid}/a.txt?sig="
+        + share_links.artifact_signature(LINK_ID, aid).upper(),
+        # Signed, but not a link id: still the same 404, never a 500.
+        "non_uuid_link_valid_sig": f"/api/shared/l/not-a-uuid/artifacts/{aid}/a.txt?sig="
+        + share_links.artifact_signature("not-a-uuid", aid),
+    }[case]
+
+    got = await anon_client.get(url)
+
+    assert got.status_code == 404
+    # Rejected before any lookup: a bad signature costs no query.
+    assert mock_db.scalar.await_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("link", "archived"),
+    [
+        (False, False),  # unknown or revoked link, with a valid signature
+        (True, True),  # archived (deleted) conversation
+        (True, None),  # the link's session row is gone
+    ],
+)
+async def test_shared_route_404_for_dead_links(
+    anon_client: AsyncClient,
+    mock_db: AsyncMock,
+    mock_session_obj: MagicMock,
+    workdir_root: Path,
+    link: bool,
+    archived: bool | None,
+) -> None:
+    """008-AC19: unknown, revoked and archived answer 404 even with a good signature."""
+    aid = _captured(workdir_root, mock_session_obj, "a.txt", b"hello")
+    _link_for(mock_db, mock_session_obj.id if link else None, archived)
+
+    got = await anon_client.get(_signed(aid, "a.txt"))
+
+    assert got.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_shared_route_looks_up_active_links_only(
+    anon_client: AsyncClient, mock_db: AsyncMock
+) -> None:
+    """008-AC19: a revoked link (is_active false) is filtered out by the lookup itself."""
+    _link_for(mock_db, None)
+
+    await anon_client.get(_signed("0" * 32, "a.txt"))
+
+    stmt = mock_db.scalar.await_args_list[0].args[0]
+    where = str(stmt.whereclause.compile(compile_kwargs={"literal_binds": True}))
+    assert f"session_share_links.id = '{LINK_ID.hex}'" in where
+    assert "session_share_links.is_active = true" in where
+
+
+@pytest.mark.asyncio
+async def test_shared_route_never_serves_another_sessions_artifact(
+    anon_client: AsyncClient,
+    mock_db: AsyncMock,
+    mock_session_obj: MagicMock,
+    workdir_root: Path,
+) -> None:
+    """008-AC19: the session comes from the link; another session's snapshot is out of reach."""
+    other = MagicMock(id=uuid.uuid4())
+    aid = _captured(workdir_root, other, "a.txt", b"secret")
+    _link_for(mock_db, mock_session_obj.id)
+
+    got = await anon_client.get(_signed(aid, "a.txt"))
+
+    assert (workdir_root / str(other.id) / "artifacts" / aid / "a.txt").is_file()
+    assert got.status_code == 404
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["..%2Fa.txt", "missing.txt", "a%2Fb.txt"])
+async def test_shared_route_404_for_bad_names(
+    anon_client: AsyncClient,
+    mock_db: AsyncMock,
+    mock_session_obj: MagicMock,
+    workdir_root: Path,
+    name: str,
+) -> None:
+    """008-AC19: the name is not signed; open_snapshot still refuses separators and unknowns."""
+    aid = _captured(workdir_root, mock_session_obj, "a.txt", b"hello")
+    _link_for(mock_db, mock_session_obj.id)
+
+    got = await anon_client.get(_signed(aid, name))
+
+    assert got.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_shared_route_compares_signatures_in_constant_time(
+    anon_client: AsyncClient,
+    mock_db: AsyncMock,
+    mock_session_obj: MagicMock,
+    workdir_root: Path,
+) -> None:
+    """008-AC19: the signature check goes through hmac.compare_digest, never ==."""
+    aid = _captured(workdir_root, mock_session_obj, "a.txt", b"hello")
+    _link_for(mock_db, mock_session_obj.id)
+    sig = share_links.artifact_signature(LINK_ID, aid)
+
+    with patch.object(
+        share_links.hmac, "compare_digest", wraps=share_links.hmac.compare_digest
+    ) as compare:
+        got = await anon_client.get(_signed(aid, "a.txt"))
+
+    assert got.status_code == 200
+    compare.assert_called_once_with(sig.encode(), sig.encode())
+
+
+def test_artifact_url_key_is_derived_not_the_jwt_secret() -> None:
+    """The HMAC key is derived from secret_key, so no signature is ever a JWT-key MAC."""
+    import hashlib
+    import hmac
+
+    raw = hmac.new(
+        get_settings().secret_key.encode(),
+        f"artifact|{LINK_ID}|{'a' * 32}".encode(),
+        hashlib.sha256,
+    ).hexdigest()
+    assert share_links.artifact_signature(LINK_ID, "a" * 32) != raw
+    assert share_links.valid_artifact_signature(
+        str(LINK_ID), "a" * 32, share_links.artifact_signature(LINK_ID, "a" * 32)
     )
 
 

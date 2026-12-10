@@ -1,14 +1,19 @@
 """Tests for multi-user conversation sharing — access layer + sharing endpoints."""
 
 import asyncio
+import json
 import uuid
 from datetime import UTC, datetime
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 from fastapi import HTTPException
 from httpx import AsyncClient
+
+# A share link's id; the sanitizer signs artifact URLs with it, never with the token.
+LINK_ID = uuid.UUID("0f0f0f0f-0000-4000-8000-000000000001")
 
 # ---------------------------------------------------------------------------
 # get_session_role / check_session_owner — unit tests on the access helpers
@@ -923,7 +928,7 @@ async def test_get_shared_conversation_excludes_system(
         messages=[sys_msg, user_msg],
     )
 
-    mock_db.scalar = AsyncMock(return_value=SimpleNamespace(session_id=sid))  # active link
+    mock_db.scalar = AsyncMock(return_value=SimpleNamespace(id=LINK_ID, session_id=sid))
     session_result = MagicMock()
     session_result.scalar_one_or_none.return_value = session
     mock_db.execute = AsyncMock(return_value=session_result)
@@ -936,6 +941,68 @@ async def test_get_shared_conversation_excludes_system(
     # The system event line is stripped from the public transcript.
     assert len(data["messages"]) == 1
     assert data["messages"][0]["role"] == "user"
+
+
+@pytest.mark.asyncio
+async def test_get_shared_conversation_projects_artifacts_rows(
+    authenticated_client: AsyncClient, mock_db: AsyncMock
+) -> None:
+    """008-AC19: artifact rows reach the share view reduced to their card fields + signed URL."""
+    from app.services.share_links import artifact_signature
+
+    sid = uuid.uuid4()
+    aid = "a" * 32
+    artifacts_row = SimpleNamespace(
+        role="system",
+        content={
+            "type": "session_event",
+            "subject": "artifacts",
+            "action": "created",
+            "artifact_id": aid,
+            "files": [
+                {"name": "r.html", "content_type": "text/html", "size": 3, "path": "/srv/x"},
+                "junk",
+            ],
+            "targets": [{"user": "alice"}],
+            "summary": "internal",
+        },
+        id=uuid.uuid4(),
+        created_at=datetime.now(UTC),
+    )
+    other_events = [
+        SimpleNamespace(
+            role="system",
+            content={"type": "session_event", "subject": subject, "action": "x"},
+            id=uuid.uuid4(),
+            created_at=datetime.now(UTC),
+        )
+        for subject in ("connector", "turn", "model")
+    ]
+    session = SimpleNamespace(id=sid, title="t", user=None, messages=[*other_events, artifacts_row])
+    token = "SECRET-SHARE-TOKEN-123"
+    mock_db.scalar = AsyncMock(
+        return_value=SimpleNamespace(id=LINK_ID, session_id=sid, token=token)
+    )
+    session_result = MagicMock()
+    session_result.scalar_one_or_none.return_value = session
+    mock_db.execute = AsyncMock(return_value=session_result)
+
+    resp = await authenticated_client.get(f"/api/shared/{token}")
+
+    assert resp.status_code == 200
+    assert [m["content"] for m in resp.json()["messages"]] == [
+        {
+            "type": "session_event",
+            "subject": "artifacts",
+            "action": "created",
+            "artifact_id": aid,
+            "files": [{"name": "r.html", "content_type": "text/html", "size": 3}],
+            "link_id": str(LINK_ID),
+            "sig": artifact_signature(LINK_ID, aid),
+        }
+    ]
+    # Class guard: nothing the share view emits carries the token (the frame reads its URL).
+    assert token not in json.dumps(resp.json())
 
 
 @pytest.mark.asyncio
@@ -997,6 +1064,59 @@ async def test_websocket_shared_refusals_accept_before_close(refusal: str) -> No
         call.accept(subprotocol="inkwest"),
         call.close(code=expected),
     ]
+
+
+@pytest.mark.asyncio
+async def test_share_link_lookups_filter_on_active() -> None:
+    """The one lookup the REST view, the WS handshake and the signed route share."""
+    from app.services import share_links
+
+    db = AsyncMock()
+    db.scalar = AsyncMock(return_value=None)
+    assert await share_links.active_link(db, "tok") is None
+    assert await share_links.active_link_by_id(db, LINK_ID) is None
+    for (stmt,), _ in db.scalar.await_args_list:
+        where = str(stmt.whereclause.compile(compile_kwargs={"literal_binds": True}))
+        assert "session_share_links.is_active = true" in where
+
+
+@pytest.mark.asyncio
+async def test_websocket_shared_signs_artifacts_with_the_link_id_never_the_token() -> None:
+    """008-AC19: the live artifacts event a guest gets carries a signed URL, never the token."""
+    from fastapi import WebSocketDisconnect
+
+    from app.api.routes import chat
+    from app.services.share_links import valid_artifact_signature
+
+    token = "SECRET-SHARE-TOKEN-123"
+    ws = AsyncMock()
+    ws.receive_json = AsyncMock(side_effect=WebSocketDisconnect())
+    db = AsyncMock()
+    db.scalar = AsyncMock(return_value=MagicMock(id=LINK_ID, session_id="sess-1", token=token))
+    db.get = AsyncMock(return_value=MagicMock())
+    sanitizers: list = []
+
+    # Captured at call time: the follow task is cancelled before it would run.
+    def follow(_ws: object, _sid: str, sanitize: object) -> object:
+        sanitizers.append(sanitize)
+        return asyncio.sleep(0)
+
+    with (
+        patch.object(chat, "async_session_maker", _session_cm(db)),
+        patch.object(chat, "connect", AsyncMock(return_value=True)),
+        patch.object(chat, "disconnect", AsyncMock()),
+        patch.object(chat, "_register_presence_raw", AsyncMock()),
+        patch.object(chat, "_unregister_presence", AsyncMock()),
+        patch.object(chat, "_follow_turns", follow),
+    ):
+        await chat.websocket_shared(ws, token)
+
+    out = sanitizers[0](
+        {"type": "artifacts", "metadata": {"artifact_id": "a" * 32, "files": [], "held": True}}
+    )
+    assert token not in json.dumps(out)
+    assert out["metadata"]["link_id"] == str(LINK_ID)
+    assert valid_artifact_signature(str(LINK_ID), "a" * 32, out["metadata"]["sig"])
 
 
 # ---------------------------------------------------------------------------
@@ -1110,14 +1230,12 @@ async def test_dev_switch_404_under_oidc(authenticated_client: AsyncClient) -> N
         {"type": "error", "content": "boto3 AccessDenied for arn:aws:iam::123"},
         {"type": "search_results", "metadata": {"results": [{"url": "x"}]}},
         {"type": "some_future_event", "content": "unknown"},
-        # Share-page artifacts ship with their token-scoped route (spec 008 phase 4).
-        {"type": "artifacts", "metadata": {"artifact_id": "a" * 32, "files": []}},
     ],
 )
 def test_sanitize_shared_event_drops_internal_events(payload: dict) -> None:
     from app.api.routes.chat import _sanitize_shared_event
 
-    assert _sanitize_shared_event(payload) is None
+    assert _sanitize_shared_event(payload, LINK_ID) is None
 
 
 @pytest.mark.parametrize(
@@ -1132,7 +1250,44 @@ def test_sanitize_shared_event_passes_presentational_events(payload: dict) -> No
     from app.api.routes.chat import _sanitize_shared_event
 
     # Forwarded verbatim — these are exactly what the REST transcript already shows.
-    assert _sanitize_shared_event(payload) == payload
+    assert _sanitize_shared_event(payload, LINK_ID) == payload
+
+
+def test_sanitize_shared_event_projects_artifacts() -> None:
+    """008-AC19: the live artifacts event reaches guests reduced to its card fields."""
+    from app.api.routes.chat import _sanitize_shared_event
+    from app.services.share_links import artifact_signature
+
+    files = [{"name": "r.html", "content_type": "text/html", "size": 3, "path": "/srv/x"}]
+    out = _sanitize_shared_event(
+        {
+            "type": "artifacts",
+            "content": "x",
+            "metadata": {"artifact_id": "a" * 32, "files": files, "held": True, "turn": 7},
+        },
+        LINK_ID,
+    )
+    assert out == {
+        "type": "artifacts",
+        "metadata": {
+            "artifact_id": "a" * 32,
+            "files": [{"name": "r.html", "content_type": "text/html", "size": 3}],
+            "link_id": str(LINK_ID),
+            "sig": artifact_signature(LINK_ID, "a" * 32),
+            "held": True,
+        },
+    }
+    # Unheld (error/cancel path) and a malformed payload stay well-formed, unsigned.
+    assert _sanitize_shared_event({"type": "artifacts", "metadata": {"held": "yes"}}, LINK_ID) == {
+        "type": "artifacts",
+        "metadata": {
+            "artifact_id": None,
+            "files": [],
+            "link_id": str(LINK_ID),
+            "sig": None,
+            "held": False,
+        },
+    }
 
 
 def test_sanitize_shared_event_strips_done_metadata() -> None:
@@ -1144,12 +1299,13 @@ def test_sanitize_shared_event_strips_done_metadata() -> None:
         {
             "type": "done",
             "metadata": {"input_tokens": 100, "output_tokens": 50, "iterations": 3},
-        }
+        },
+        LINK_ID,
     )
     assert out == {"type": "done"}
 
     stopped = _sanitize_shared_event(
-        {"type": "done", "metadata": {"stopped": True, "output_tokens": 50}}
+        {"type": "done", "metadata": {"stopped": True, "output_tokens": 50}}, LINK_ID
     )
     assert stopped == {"type": "done", "metadata": {"stopped": True}}
 
@@ -1213,7 +1369,8 @@ async def test_pump_turn_sanitizes_guest_stream() -> None:
     await queue.put(chat.TURN_END)
 
     with patch.object(chat.turn_runner, "unsubscribe", new=AsyncMock()):
-        await chat._pump_turn(ws, "sid", snapshot, queue, chat._sanitize_shared_event)
+        sanitize = partial(chat._sanitize_shared_event, link_id=LINK_ID)
+        await chat._pump_turn(ws, "sid", snapshot, queue, sanitize)
 
     sent = [c.args[0] for c in ws.send_json.call_args_list]
     assert {"type": "text_delta", "content": "hello"} in sent

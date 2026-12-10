@@ -249,7 +249,14 @@ export function MessageBubble({ message, onRetry, highlighted, isLatest = true }
     const aid = artifactIdOf(message);
     if (aid) {
       const c = message.content as SessionEventContent;
-      return <ArtifactCards sessionId={message.session_id} artifactId={aid} files={c.files ?? []} />;
+      return (
+        <ArtifactCards
+          sessionId={message.session_id}
+          artifactId={aid}
+          files={c.files ?? []}
+          share={c.link_id && c.sig ? { linkId: c.link_id, sig: c.sig } : undefined}
+        />
+      );
     }
     return (
       <SessionEventLine

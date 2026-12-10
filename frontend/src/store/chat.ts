@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import { Attachment, ContentBlock, Message, MessageContent } from '@/types/api';
+import { ArtifactFile, Attachment, ContentBlock, Message, MessageContent } from '@/types/api';
 
 // The backend persists a turn the way the model API frames it — and how many rows
 // that takes depends on the orchestrator. The CLI path writes ONE fused assistant
@@ -52,6 +52,33 @@ export function transcriptForRender(
   return isStreaming && hasStreamingBuffer && last?.role === 'assistant'
     ? messages.slice(0, -1)
     : messages;
+}
+
+/** The card row of a live `artifacts` event: the same content as its history row, so both
+ * render through one path. Null when the event carries no artifact id. */
+export function artifactsMessage(
+  metadata: Record<string, unknown> | undefined,
+  sessionId: string,
+): Message | null {
+  const artifactId = metadata?.artifact_id;
+  if (typeof artifactId !== 'string') return null;
+  return {
+    id: `artifacts-${artifactId}`,
+    session_id: sessionId,
+    role: 'system',
+    content: {
+      type: 'session_event',
+      subject: 'artifacts',
+      action: 'created',
+      artifact_id: artifactId,
+      files: (metadata?.files as ArtifactFile[] | undefined) ?? [],
+      // Share page only: what builds the signed URL.
+      ...(typeof metadata?.link_id === 'string' && typeof metadata?.sig === 'string'
+        ? { link_id: metadata.link_id, sig: metadata.sig }
+        : {}),
+    },
+    created_at: new Date().toISOString(),
+  };
 }
 
 /** The artifact id of an artifacts session-event row (live card or history row), else undefined. */

@@ -2549,3 +2549,6 @@ async def test_row_committed_despite_a_reported_failure_keeps_its_snapshot(
         assert await turn_runner._artifacts_row_exists(str(sid), ARTIFACTS["artifact_id"])
         assert not await turn_runner._artifacts_row_exists(str(sid), "c" * 32)
         assert not await turn_runner._artifacts_row_exists(str(uuid.uuid4()), "b" * 32)
+        # Another subject carrying the same id is not the turn's artifacts row.
+        await save_session_event(db, sid, "turn", "aborted", payload={"artifact_id": "d" * 32})
+        assert not await turn_runner._artifacts_row_exists(str(sid), "d" * 32)

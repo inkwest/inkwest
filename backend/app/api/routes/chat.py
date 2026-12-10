@@ -16,6 +16,7 @@ from collections import defaultdict
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 from uuid import UUID
 
@@ -32,7 +33,6 @@ from app.core.database import async_session_maker
 from app.core.rate_limit import TokenBucket
 from app.models.cluster import Cluster
 from app.models.session import Session
-from app.models.session_share_link import SessionShareLink
 from app.models.user import User
 from app.services.ai_client import Orchestrator, get_orchestrator
 from app.services.budget_service import check_budget, is_budget_enabled
@@ -44,6 +44,7 @@ from app.services.compaction import (
 from app.services.mcp_dek_handshake import handle_dek_message, note_connect, note_disconnect
 from app.services.messages import clear_retry_state, get_retryable_message
 from app.services.session_access import get_session_role, turn_refusal
+from app.services.share_links import active_link, shared_artifact_fields
 from app.services.turn_runner import TURN_END, turn_runner
 
 logger = logging.getLogger(__name__)
@@ -219,10 +220,10 @@ async def close_share_link_connections(token: str) -> None:
 # (SharedMessage) deliberately omits: model reasoning (`thinking`/`reasoning`),
 # per-turn token/cost/iteration metadata, or interactive/connector prompts. Only
 # the answer text and the tool I/O the transcript already shows are forwarded.
-_SHARED_VIEWER_EVENTS = frozenset({"text_delta", "tool_start", "tool_result", "done"})
+_SHARED_VIEWER_EVENTS = frozenset({"text_delta", "tool_start", "tool_result", "done", "artifacts"})
 
 
-def _sanitize_shared_event(payload: dict[str, Any]) -> dict[str, Any] | None:
+def _sanitize_shared_event(payload: dict[str, Any], link_id: UUID) -> dict[str, Any] | None:
     """Project a live turn event down to what a public share-link viewer may see.
 
     Returns the (possibly trimmed) payload to forward, or ``None`` to drop it, keeping
@@ -238,6 +239,12 @@ def _sanitize_shared_event(payload: dict[str, Any]) -> dict[str, Any] | None:
         if payload.get("metadata", {}).get("stopped"):
             return {"type": "done", "metadata": {"stopped": True}}
         return {"type": "done"}
+    if etype == "artifacts":
+        meta = payload.get("metadata") or {}
+        return {
+            "type": "artifacts",
+            "metadata": {**shared_artifact_fields(meta, link_id), "held": meta.get("held") is True},
+        }
     return payload
 
 
@@ -918,16 +925,12 @@ async def websocket_shared(websocket: WebSocket, token: str) -> None:
     every other inbound frame is ignored. Revoking the link closes this socket.
     """
     async with async_session_maker() as db:
-        link = await db.scalar(
-            select(SessionShareLink).where(
-                SessionShareLink.token == token,
-                SessionShareLink.is_active == True,  # noqa: E712
-            )
-        )
+        link = await active_link(db, token)
         if link is None:
             await _refuse_handshake(websocket, 4004)  # invalid / revoked
             return
         session_id = str(link.session_id)
+        link_id = link.id
         session = await db.get(Session, session_id)
         if session is None:
             await _refuse_handshake(websocket, 4004)
@@ -963,7 +966,7 @@ async def websocket_shared(websocket: WebSocket, token: str) -> None:
         # Anonymous viewer: sanitize live events to the public-safe subset (see
         # _sanitize_shared_event) so the stream never leaks what the REST view omits.
         follow_task = asyncio.create_task(
-            _follow_turns(websocket, session_id, _sanitize_shared_event)
+            _follow_turns(websocket, session_id, partial(_sanitize_shared_event, link_id=link_id))
         )
         while True:
             data = await websocket.receive_json()

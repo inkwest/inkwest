@@ -1,7 +1,7 @@
 import { ReactNode, useState } from 'react';
 import { Download, FileText, Maximize2 } from 'lucide-react';
 import { ArtifactFile } from '@/types/api';
-import { artifactUrl } from '@/services/api';
+import { artifactUrl, sharedArtifactUrl } from '@/services/api';
 import { Modal } from '@/components/ui/Modal';
 import { formatSize } from '@/lib/utils';
 
@@ -9,6 +9,8 @@ interface Props {
   sessionId: string;
   artifactId: string;
   files: ArtifactFile[];
+  /** Set on the public share page: URLs go through the signed share route. */
+  share?: { linkId: string; sig: string };
 }
 
 function isHtml(file: ArtifactFile): boolean {
@@ -120,14 +122,18 @@ function FileCard({ file, download }: { file: ArtifactFile; download: string }) 
 }
 
 /** The files one turn wrote into /workdir/artifacts (spec 008). */
-export function ArtifactCards({ sessionId, artifactId, files }: Props) {
+export function ArtifactCards({ sessionId, artifactId, files, share }: Props) {
   if (files.length === 0) return null;
+  const urlOf = (name: string, download = false) =>
+    share
+      ? sharedArtifactUrl(share.linkId, share.sig, artifactId, name, download)
+      : artifactUrl(sessionId, artifactId, name, download);
   return (
     <div className="flex justify-start">
       <div className="flex w-full max-w-[80%] flex-col items-start gap-2" aria-label="Artifacts" role="group">
         {files.map((file) => {
-          const src = artifactUrl(sessionId, artifactId, file.name);
-          const download = artifactUrl(sessionId, artifactId, file.name, true);
+          const src = urlOf(file.name);
+          const download = urlOf(file.name, true);
           if (isHtml(file)) {
             return <HtmlCard key={file.name} file={file} src={src} download={download} />;
           }

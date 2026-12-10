@@ -130,6 +130,51 @@ describe('MessageBubble artifacts row', () => {
   });
 });
 
+describe('share page cards', () => {
+  const LINK = '0f0f0f0f-0000-4000-8000-000000000001';
+  const SIG = 'ab'.repeat(32);
+  const shared = `${API_URL}/api/shared/l/${LINK}/artifacts/${AID}`;
+
+  it('008-AC19: share mode routes every URL through the signed route', () => {
+    const { container } = render(
+      <ArtifactCards sessionId="" artifactId={AID} files={[html, svg, pdf]} share={{ linkId: LINK, sig: SIG }} />,
+    );
+    expect(container.querySelector('iframe')?.getAttribute('src')).toBe(`${shared}/report.html?sig=${SIG}`);
+    expect(screen.getByRole('img', { name: 'chart.svg' }).getAttribute('src')).toBe(
+      `${shared}/chart.svg?sig=${SIG}`,
+    );
+    expect(screen.getAllByRole('link').map((a) => a.getAttribute('href'))).toEqual([
+      `${shared}/report.html?sig=${SIG}&download=1`,
+      `${shared}/chart.svg?sig=${SIG}&download=1`,
+      `${shared}/audit.pdf?sig=${SIG}&download=1`,
+    ]);
+    // Read-only: preview, full screen and download, nothing else.
+    expect(screen.getAllByRole('button').map((b) => b.getAttribute('aria-label'))).toEqual([
+      'Open report.html full screen (interactive)',
+    ]);
+  });
+
+  it('008-AC19: a shared artifacts row (link_id + sig) renders signed URLs', () => {
+    const row: Message = {
+      id: 'row-1',
+      session_id: '',
+      role: 'system',
+      content: {
+        type: 'session_event',
+        subject: 'artifacts',
+        action: 'created',
+        artifact_id: AID,
+        files: [html],
+        link_id: LINK,
+        sig: SIG,
+      },
+      created_at: 'x',
+    };
+    const { container } = render(<MessageList messages={[row]} />);
+    expect(container.querySelector('iframe')?.getAttribute('src')).toBe(`${shared}/report.html?sig=${SIG}`);
+  });
+});
+
 describe('MessageList artifacts key', () => {
   it('the history row replacing the live card keeps the same iframe (no reload)', () => {
     const content = {
