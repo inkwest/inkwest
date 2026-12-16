@@ -11,8 +11,8 @@ Get Inkwest running locally in under 5 minutes.
 ## 1. Clone and Configure
 
 ```bash
-git clone https://github.com/kubepanion/kubepanion.git
-cd kubepanion
+git clone https://github.com/inkwest/inkwest.git
+cd inkwest
 
 # Copy example env and configure your AI provider
 cp .env.example .env

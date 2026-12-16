@@ -1,10 +1,10 @@
 # Inkwest
 
-AI-powered investigation assistant. Chat with an AI that brokers scoped, read-only access across Kubernetes, AWS, and GitLab — plus Coralogix observability via MCP — to help diagnose issues, explain configurations, and trace problems end to end.
+AI-powered investigation assistant. Chat with an AI that brokers scoped, read-only access across Kubernetes, AWS, and GitLab — plus observability and other tools through MCP servers (e.g. Coralogix) — to help diagnose issues, explain configurations, and trace problems end to end.
 
 ## Why Inkwest?
 
-Investigating a production issue rarely stays inside one system: it spans the Kubernetes workload, the AWS resources behind it, the GitLab pipeline that shipped it, and the logs in Coralogix. Getting hands-on access to each — VPN, kubectl, the right kubeconfig, AWS profiles, tokens — is real overhead, and per-developer local setup (MCP servers, CLI plugins) only multiplies it.
+Investigating a production issue rarely stays inside one system: it spans the Kubernetes workload, the AWS resources behind it, the GitLab pipeline that shipped it, and the logs in your observability stack. Getting hands-on access to each — VPN, kubectl, the right kubeconfig, AWS profiles, tokens — is real overhead, and per-developer local setup (MCP servers, CLI plugins) only multiplies it.
 
 Inkwest removes that friction. A shared web interface that's always connected, already authenticated, and scoped to the right systems. Developers ask questions in plain language; the AI runs the right read-only queries across the granted connectors and explains what's going on. Kubernetes is one of those connectors, not the whole story.
 
@@ -13,7 +13,7 @@ It also solves the permissions problem. Instead of handing out broad access "jus
 ## Features
 
 - **Conversational investigation**: Describe your problem in natural language
-- **Cross-system access**: Kubernetes, AWS, and GitLab connectors plus Coralogix observability (logs/metrics/traces) via MCP — all scoped read-only per session
+- **Cross-system access**: Kubernetes, AWS, and GitLab connectors plus MCP servers for observability (logs/metrics/traces, e.g. Coralogix) and more — all scoped read-only per session
 - **Intelligent tool use**: AI automatically runs relevant queries across the granted connectors
 - **Session persistence**: Resume previous investigation sessions with rename/delete support
 - **Multi-cluster support**: Switch between different Kubernetes contexts
@@ -73,8 +73,8 @@ It also solves the permissions problem. Instead of handing out broad access "jus
 
 ```bash
 # Clone the repository
-git clone https://github.com/kubepanion/kubepanion.git
-cd kubepanion
+git clone https://github.com/inkwest/inkwest.git
+cd inkwest
 
 # Copy environment templates
 cp .env.example .env
@@ -151,7 +151,7 @@ When using Claude CLI as the AI provider:
 ## Project Structure
 
 ```
-kubepanion/
+inkwest/
 ├── backend/                 # Python FastAPI backend
 │   ├── app/
 │   │   ├── api/             # API routes (REST + WebSocket)
