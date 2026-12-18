@@ -1,11 +1,13 @@
 """Tests for the MCP -> .claude.json merge (app.services.mcp_config)."""
 
 import json
+import os
 import uuid
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 from app.services.mcp_config import (
+    _read_config,
     apply_session_mcp_selection,
     merge_mcp_selection,
 )
@@ -231,3 +233,22 @@ def test_build_session_static_servers_reuses_prior_jwt(monkeypatch):
         ["cx"], base="http://alias:8000", user_id=_USER, session_id=_SID, existing=first
     )
     assert first["cx"]["headers"] == second["cx"]["headers"]  # token reused, not re-minted
+
+
+# --- the sandbox can swap .claude.json for a symlink or a FIFO ---------------
+
+
+def test_read_config_does_not_follow_a_planted_symlink(tmp_path):
+    secret = tmp_path / "backend-secret.json"
+    secret.write_text('{"token": "s3cr3t"}')
+    planted = tmp_path / ".claude.json"
+    planted.symlink_to(secret)
+
+    assert _read_config(str(planted)) == {}
+
+
+def test_read_config_does_not_block_on_a_fifo(tmp_path):
+    planted = tmp_path / ".claude.json"
+    os.mkfifo(planted)
+
+    assert _read_config(str(planted)) == {}

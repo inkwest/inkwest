@@ -6,6 +6,7 @@ are parsed from the frontmatter, the content is written verbatim to the sandbox,
 legacy (pre-frontmatter) rows are migrated idempotently.
 """
 
+import os
 import uuid
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -147,6 +148,100 @@ def test_apply_writes_verbatim_and_prunes_orphans(tmp_path):
 
         apply_session_skills(sid, [a])  # b removed → pruned
         assert not (root / "diagnose-pod").exists()
+
+
+# --- the sandbox can rewrite anything under claude/ --------------------------
+
+
+def _victim(tmp_path):
+    """A tree outside the session that a planted symlink points at."""
+    victim = tmp_path / "victim"
+    (victim / "other-conv").mkdir(parents=True)
+    (victim / "other-conv" / "data").write_text("keep")
+    (victim / "summarize-mr").mkdir()
+    (victim / "summarize-mr" / "SKILL.md").write_text("keep")
+    return victim
+
+
+def _apply(session_root, skills):
+    with (
+        patch(
+            "app.services.session_skills.get_settings", return_value=MagicMock(sandbox_enabled=True)
+        ),
+        patch("app.services.sandbox.session_dir", return_value=str(session_root)),
+    ):
+        apply_session_skills(str(uuid.uuid4()), skills)
+
+
+def _assert_victim_intact(victim):
+    assert (victim / "other-conv" / "data").read_text() == "keep"
+    assert (victim / "summarize-mr" / "SKILL.md").read_text() == "keep"
+
+
+def test_apply_replaces_a_symlinked_skills_dir(tmp_path):
+    victim = _victim(tmp_path)
+    session = tmp_path / "session"
+    (session / "claude").mkdir(parents=True)
+    (session / "claude" / "skills").symlink_to(victim)
+
+    _apply(session, [_skill("summarize-mr", SKILL_MD)])
+
+    _assert_victim_intact(victim)
+    skills = session / "claude" / "skills"
+    assert not skills.is_symlink()
+    assert (skills / "summarize-mr" / "SKILL.md").read_text() == SKILL_MD
+
+
+def test_apply_replaces_a_skills_file(tmp_path):
+    session = tmp_path / "session"
+    (session / "claude").mkdir(parents=True)
+    (session / "claude" / "skills").write_text("planted")
+
+    _apply(session, [_skill("summarize-mr", SKILL_MD)])
+
+    assert (session / "claude" / "skills" / "summarize-mr" / "SKILL.md").read_text() == SKILL_MD
+
+
+def test_apply_never_follows_symlinks_inside_skills(tmp_path):
+    victim = _victim(tmp_path)
+    outside = tmp_path / "outside.md"
+    outside.write_text("keep")
+    skills = tmp_path / "session" / "claude" / "skills"
+    skills.mkdir(parents=True)
+    (skills / "summarize-mr").symlink_to(victim / "summarize-mr")  # desired slug
+    (skills / "stale").symlink_to(victim / "other-conv")  # pruned slug
+    (skills / "diagnose-pod").mkdir()
+    (skills / "diagnose-pod" / "SKILL.md").symlink_to(outside)  # desired file
+
+    _apply(
+        tmp_path / "session",
+        [_skill("summarize-mr", SKILL_MD), _skill("diagnose-pod", "---\nname: d\n---\n")],
+    )
+
+    _assert_victim_intact(victim)
+    assert outside.read_text() == "keep"
+    assert not (skills / "stale").exists() and not (skills / "stale").is_symlink()
+    assert (skills / "summarize-mr" / "SKILL.md").read_text() == SKILL_MD
+    assert not (skills / "diagnose-pod" / "SKILL.md").is_symlink()
+
+
+def test_apply_skips_a_fifo_skill_file(tmp_path):
+    skill_dir = tmp_path / "session" / "claude" / "skills" / "summarize-mr"
+    skill_dir.mkdir(parents=True)
+    os.mkfifo(skill_dir / "SKILL.md")  # a blocking open would wedge the turn
+
+    _apply(tmp_path / "session", [_skill("summarize-mr", SKILL_MD)])
+
+    assert (skill_dir / "SKILL.md").read_text() == SKILL_MD
+
+
+def test_apply_replaces_a_skill_file_that_is_a_directory(tmp_path):
+    skill_dir = tmp_path / "session" / "claude" / "skills" / "summarize-mr"
+    (skill_dir / "SKILL.md" / "nested").mkdir(parents=True)
+
+    _apply(tmp_path / "session", [_skill("summarize-mr", SKILL_MD)])
+
+    assert (skill_dir / "SKILL.md").read_text() == SKILL_MD
 
 
 # --- legacy migration over the DB --------------------------------------------
