@@ -16,7 +16,8 @@ import contextlib
 import logging
 import os
 import shutil
-import tempfile
+import stat
+import uuid
 from collections.abc import Sequence
 from typing import Protocol
 
@@ -29,6 +30,9 @@ from app.core.slug import slugify
 from app.models.skill import Skill
 
 logger = logging.getLogger(__name__)
+
+_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+_SKILL_FILE = "SKILL.md"
 
 
 class MaterializableSkill(Protocol):
@@ -89,23 +93,30 @@ def apply_session_skills(session_id: str, skills: Sequence[MaterializableSkill])
         content = skill.content if skill.content.endswith("\n") else skill.content + "\n"
         desired[slug] = content
 
-    # 0755 so the toolbox (a different uid) can traverse/read; per-conversation dir.
-    os.makedirs(target, mode=0o755, exist_ok=True)
-    os.chmod(target, 0o755)
-
-    existing: set[str] = set()
-    with contextlib.suppress(FileNotFoundError):
-        existing = {n for n in os.listdir(target) if os.path.isdir(os.path.join(target, n))}
-    for slug in existing - desired.keys():
-        shutil.rmtree(os.path.join(target, slug), ignore_errors=True)
-
-    for slug, content in desired.items():
-        skill_dir = os.path.join(target, slug)
-        os.makedirs(skill_dir, mode=0o755, exist_ok=True)
-        os.chmod(skill_dir, 0o755)
-        path = os.path.join(skill_dir, "SKILL.md")
-        if _read(path) != content:  # idempotent: skip rewrite when unchanged
-            _write_atomic(path, content)
+    # claude/ is world-writable and bind-mounted into the sandbox, which can swap any entry
+    # under it for a symlink: everything below runs relative to O_NOFOLLOW dir fds.
+    claude_dir = os.path.dirname(target)
+    os.makedirs(claude_dir, exist_ok=True)  # its parent, the session root, is backend-only
+    claude_fd = os.open(claude_dir, _DIR_FLAGS)
+    try:
+        skills_fd = _own_dir(claude_fd, os.path.basename(target))
+    finally:
+        os.close(claude_fd)
+    try:
+        for name in set(os.listdir(skills_fd)) - desired.keys():
+            _remove(skills_fd, name)
+        for slug, content in desired.items():
+            slug_fd = _own_dir(skills_fd, slug)
+            try:
+                current = _read(slug_fd)
+                if current is None:  # absent, or not a regular file rename could replace
+                    _remove(slug_fd, _SKILL_FILE)
+                if current != content:  # idempotent: skip rewrite when unchanged
+                    _write_atomic(slug_fd, content)
+            finally:
+                os.close(slug_fd)
+    finally:
+        os.close(skills_fd)
 
 
 async def ensure_skills_frontmatter(db: AsyncSession) -> None:
@@ -145,23 +156,64 @@ async def ensure_skills_frontmatter(db: AsyncSession) -> None:
         logger.info("skills_frontmatter_migrated", extra={"count": converted})
 
 
-def _read(path: str) -> str | None:
+def _remove(dir_fd: int, name: str) -> None:
+    """Delete ``name`` under ``dir_fd`` without following it (a symlink loses only itself)."""
+    with contextlib.suppress(FileNotFoundError):
+        if stat.S_ISDIR(os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_mode):
+            shutil.rmtree(name, dir_fd=dir_fd)  # fd-based on Linux: never leaves the tree
+        else:
+            os.unlink(name, dir_fd=dir_fd)
+
+
+def _own_dir(parent_fd: int, name: str) -> int:
+    """Open ``name`` under ``parent_fd`` as a 0755 directory this process owns.
+
+    Anything else there (symlink, file, a directory the sandbox made) is removed first, so
+    the sandbox cannot plant entries inside it. Returns an fd the caller must close.
+    """
     try:
-        with open(path) as f:
-            return f.read()
+        st = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+        if not (stat.S_ISDIR(st.st_mode) and st.st_uid == os.geteuid()):
+            _remove(parent_fd, name)
     except FileNotFoundError:
-        return None
-
-
-def _write_atomic(path: str, content: str) -> None:
-    directory = os.path.dirname(path)
-    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".SKILL.md.", suffix=".tmp")
+        pass
+    with contextlib.suppress(FileExistsError):
+        os.mkdir(name, 0o755, dir_fd=parent_fd)
+    fd = os.open(name, _DIR_FLAGS, dir_fd=parent_fd)
     try:
-        with os.fdopen(fd, "w") as f:
+        if os.fstat(fd).st_uid != os.geteuid():  # raced in between the check and the open
+            raise PermissionError(f"skills directory {name!r} is not owned by the backend")
+        os.fchmod(fd, 0o755)  # toolbox (other uid) traverses it; mkdir honours the umask
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _read(dir_fd: int) -> str | None:
+    # O_NONBLOCK: a planted FIFO must fail the type check, not wait for a writer.
+    try:
+        fd = os.open(_SKILL_FILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+    except OSError:
+        return None
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        return None
+    with os.fdopen(fd, encoding="utf-8", errors="replace") as f:
+        return f.read()
+
+
+def _write_atomic(dir_fd: int, content: str) -> None:
+    tmp = f".{_SKILL_FILE}.{uuid.uuid4().hex}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    fd = os.open(tmp, flags, 0o644, dir_fd=dir_fd)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            os.fchmod(f.fileno(), 0o644)  # toolbox (other uid) must read the skill
             f.write(content)
-        os.chmod(tmp, 0o644)  # toolbox (other uid) must read the skill
-        os.replace(tmp, path)
+        # rename replaces whatever entry sits at SKILL.md; it never follows it.
+        os.replace(tmp, _SKILL_FILE, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
     except BaseException:
         with contextlib.suppress(OSError):
-            os.unlink(tmp)
+            os.unlink(tmp, dir_fd=dir_fd)
         raise
