@@ -19,6 +19,7 @@ import contextlib
 import json
 import logging
 import os
+import stat
 import tempfile
 from typing import Any
 from uuid import UUID
@@ -87,8 +88,14 @@ def claude_json_path(session_id: str) -> str | None:
 
 
 def _read_config(path: str) -> dict[str, Any]:
+    # The sandbox can swap the file for a symlink (root would read any host JSON back into
+    # its mount) or a FIFO (the open would block the turn): read only a regular file.
     try:
-        with open(path) as f:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            raise OSError(f"not a regular file: {path}")
+        with os.fdopen(fd) as f:
             data = json.load(f)
         return data if isinstance(data, dict) else {}
     except FileNotFoundError:
