@@ -101,7 +101,7 @@ export function useEgressSocket(sessionId: string | undefined): EgressState {
 
       // Cookie-authed ticket POST (dev mode returns the dev user); the ticket
       // rides the WS subprotocol since the handshake can't carry the cookie.
-      let protocols: string[] = ['inkwest'];
+      let protocols: string[];
       try {
         const ticket = await fetchWsTicket(ticketAbort.signal);
         if (unmounted) return;

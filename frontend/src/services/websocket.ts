@@ -40,7 +40,7 @@ export class ChatWebSocket {
     const wsUrl = wsBaseUrl();
     // The ticket POST is cookie-authed (dev mode returns the dev user); the WS
     // handshake can't carry the cookie reliably, so it rides the subprotocol.
-    let protocols: string[] = ['inkwest'];
+    let protocols: string[];
     this.ticketAbort = new AbortController();
     try {
       const ticket = await fetchWsTicket(this.ticketAbort.signal);

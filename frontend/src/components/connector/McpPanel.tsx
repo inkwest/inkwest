@@ -292,7 +292,8 @@ export function McpPanel({
   const toggleDraft = (key: string) => {
     if (saving) return;
     const next = new Set(draftEnabled);
-    next.has(key) ? next.delete(key) : next.add(key);
+    if (next.has(key)) next.delete(key);
+    else next.add(key);
     setDraftEnabled(next);
   };
 
