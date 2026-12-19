@@ -4,6 +4,7 @@ import { formatTokenCount } from '@/lib/utils';
 // Cache is INPUT-side only (Bedrock/Anthropic never cache output): the glyphs map to
 // cache-read (served from the prompt cache, ~0.1x input rate) and cache-write (~1.25x,
 // 2x for 1h-TTL writes).
+// eslint-disable-next-line react-refresh/only-export-components
 export const TOKEN_GLYPH_TITLES = {
   input: 'Fresh input tokens (billed at the model input rate)',
   output: 'Output tokens',

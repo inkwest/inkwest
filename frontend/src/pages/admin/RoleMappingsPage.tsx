@@ -83,7 +83,7 @@ export function RoleMappingsPage() {
         await createRoleMapping(formData as CreateRoleMappingRequest);
       }
       handleCloseModal();
-    } catch (err) {
+    } catch {
       // Error is handled by the store
     }
   };

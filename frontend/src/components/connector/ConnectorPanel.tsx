@@ -127,7 +127,7 @@ export function ConnectorPanel({ sessionId, autoStart, layout = 'inline', autoOp
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout>;
     const tick = async () => {
-      let status = 'pending';
+      let status: string;
       try {
         status = await pollAwsDevice(sessionId);
       } catch {
